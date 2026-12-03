@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Sequence
 
 from pyshare import __version__
+from pyshare.adopt import migrate_venv, scan_venvs
 from pyshare.config import PyShareConfig, get_config
 from pyshare.db import RegistryDB
 from pyshare.exceptions import PyShareError
@@ -458,6 +459,116 @@ def _cmd_env(args: argparse.Namespace, config: PyShareConfig) -> int:
     return 0
 
 
+def _cmd_scan(args: argparse.Namespace, config: PyShareConfig) -> int:
+    root = Path(args.root).expanduser() if args.root else Path.home()
+    venvs = scan_venvs(root, include_tools=args.include_tools, config=config)
+
+    if args.json:
+        payload = [
+            {
+                "venv_path": str(v.venv_path),
+                "project_dir": str(v.project_dir),
+                "python_minor": v.python_minor,
+                "dist_count": v.dist_count,
+                "total_bytes": v.total_bytes,
+            }
+            for v in venvs
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not venvs:
+        print(f"No virtual environments found under {root}.")
+        return 0
+
+    total_bytes = sum(v.total_bytes for v in venvs)
+    print(f"Discovered {len(venvs)} virtual environment(s) under {root} ({format_bytes(total_bytes)} total):")
+    rows = [
+        [
+            v.project_dir.name,
+            v.python_minor,
+            str(v.dist_count),
+            format_bytes(v.total_bytes),
+            str(v.venv_path),
+        ]
+        for v in venvs
+    ]
+    _print_table(["Project", "Python", "Packages", "Size", "Venv Path"], rows)
+    return 0
+
+
+def _cmd_migrate(args: argparse.Namespace, config: PyShareConfig) -> int:
+    if args.scan:
+        root = Path(args.target).expanduser() if args.target else Path.home()
+        targets = [
+            v.venv_path
+            for v in scan_venvs(root, include_tools=args.include_tools, config=config)
+        ]
+    else:
+        if not args.target:
+            print("Provide a venv path or pass --scan to migrate all discovered venvs.", file=sys.stderr)
+            return 2
+        targets = [Path(args.target).expanduser()]
+
+    if not targets:
+        print("No virtual environments found to migrate.")
+        return 0
+
+    if args.dry_run:
+        print(f"[dry-run] Would migrate {len(targets)} virtual environment(s):")
+        for t in targets:
+            print(f"  - {t} (delete_old={args.delete_old})")
+        return 0
+
+    results = []
+    errors = []
+    for venv_path in targets:
+        try:
+            res = migrate_venv(
+                config,
+                venv_path,
+                project_name=args.name if not args.scan else None,
+                python=args.python,
+                delete_old=args.delete_old,
+            )
+            results.append(res)
+            status = "deleted old venv" if res.deleted_old else "kept old venv"
+            print(
+                f"Migrated '{res.project.name}' ({res.adopted_packages} pkgs: "
+                f"{res.stored_count} stored, {res.reused_count} reused; "
+                f"source {format_bytes(res.source_bytes)}; {status})"
+            )
+            for warn in res.warnings:
+                print(f"  warning: {warn}")
+        except Exception as exc:
+            errors.append((venv_path, str(exc)))
+            print(f"Failed migrating {venv_path}: {exc}", file=sys.stderr)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "migrated": len(results),
+                    "failed": len(errors),
+                    "projects": [
+                        {
+                            "name": r.project.name,
+                            "source_venv": str(r.source_venv),
+                            "env_path": r.project.env_path,
+                            "adopted_packages": r.adopted_packages,
+                            "stored_count": r.stored_count,
+                            "reused_count": r.reused_count,
+                            "deleted_old": r.deleted_old,
+                        }
+                        for r in results
+                    ],
+                },
+                indent=2,
+            )
+        )
+    return 1 if errors else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pyshare",
@@ -572,6 +683,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_env = sub.add_parser("env", help="Show environment paths and activation command")
     p_env.add_argument("-p", "--project", help="Target project name")
     p_env.set_defaults(func=_cmd_env)
+
+    # scan
+    p_scan = sub.add_parser("scan", help="Scan directory tree for existing virtual environments")
+    p_scan.add_argument("root", nargs="?", help="Directory to scan (defaults to ~)")
+    p_scan.add_argument("--include-tools", action="store_true", help="Include ~/.local and ~/.hf-cli tool venvs")
+    p_scan.add_argument("--json", action="store_true", help="Output JSON")
+    p_scan.set_defaults(func=_cmd_scan)
+
+    # migrate
+    p_mig = sub.add_parser("migrate", help="Adopt existing venv(s) into PyShare central storage")
+    p_mig.add_argument("target", nargs="?", help="Path to venv (or root dir when --scan is set)")
+    p_mig.add_argument("--scan", action="store_true", help="Scan target (or ~) and migrate all discovered venvs")
+    p_mig.add_argument("--name", help="Project name (for single-venv migration)")
+    p_mig.add_argument("--python", help="Override target Python interpreter")
+    p_mig.add_argument("--delete-old", action="store_true", help="Delete the old venv directory after verified migration")
+    p_mig.add_argument("--include-tools", action="store_true", help="Include ~/.local and ~/.hf-cli tool venvs when scanning")
+    p_mig.add_argument("--dry-run", action="store_true", help="Show discovered venvs without modifying anything")
+    p_mig.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_mig.set_defaults(func=_cmd_migrate)
 
     return parser
 

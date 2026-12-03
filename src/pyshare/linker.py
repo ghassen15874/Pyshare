@@ -11,6 +11,7 @@ from pyshare.db import StorePackageRecord
 from pyshare.env import EnvInfo
 from pyshare.exceptions import LinkError
 from pyshare.store import PackageStore
+from pyshare.wheel import compute_sha256
 
 _ENTRY_POINT_RE = re.compile(
     r"^\s*([A-Za-z0-9_.-]+)\s*:\s*([A-Za-z0-9_.]+)(?:\s*\[.*\])?\s*$"
@@ -77,6 +78,13 @@ def link_package_to_env(
                 if dst_file.is_symlink() and dst_file.resolve() == src_file.resolve():
                     linked_rel.append(f"site-packages/{rel_posix}")
                     continue
+                if (
+                    dst_file.is_symlink()
+                    and dst_file.resolve().is_file()
+                    and compute_sha256(dst_file.resolve()) == compute_sha256(src_file)
+                ):
+                    # Identical shared file (e.g. namespace __init__.py) already linked
+                    continue
                 raise LinkError(
                     f"Destination conflict in {env_info.site_packages}: {rel_posix} already exists"
                 )
@@ -100,6 +108,24 @@ def link_package_to_env(
             os.chmod(dst_script, 0o755)
             created_abs.append(dst_script)
             linked_rel.append(f"bin/{dst_script.name}")
+
+        # 2.5. Symlink any adopted prefix files (e.g., share/, etc/, include/)
+        prefix_root = store_root / "prefix"
+        for rel_posix in sorted(meta.get("prefix_files", {}).keys()):
+            src_file = prefix_root / rel_posix
+            if not src_file.exists():
+                continue
+            dst_file = env_info.env_path / rel_posix
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            if dst_file.is_symlink() or dst_file.exists():
+                if dst_file.is_symlink() and dst_file.resolve() == src_file.resolve():
+                    linked_rel.append(f"prefix/{rel_posix}")
+                    continue
+                # Skip colliding shared prefix files (e.g., docs/man) instead of failing adopt
+                continue
+            os.symlink(src_file, dst_file)
+            created_abs.append(dst_file)
+            linked_rel.append(f"prefix/{rel_posix}")
 
         # 3. Generate console_scripts / gui_scripts wrappers
         entry_points = meta.get("entry_points", {})
@@ -142,6 +168,10 @@ def unlink_paths_from_env(env_info: EnvInfo, linked_paths: list[str]) -> None:
         elif rel.startswith("bin/"):
             sub = rel[len("bin/") :]
             target = env_info.bin_dir / sub
+        elif rel.startswith("prefix/"):
+            sub = rel[len("prefix/") :]
+            target = env_info.env_path / sub
+            candidate_dirs.add(target.parent)
         else:
             continue
 

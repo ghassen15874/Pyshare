@@ -104,7 +104,7 @@ def _verify_store_package(
         return issues
 
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    for subdir_name, key in (("files", "files"), ("scripts", "scripts")):
+    for subdir_name, key in (("files", "files"), ("scripts", "scripts"), ("prefix", "prefix_files")):
         base = entry_dir / subdir_name
         for rel_posix, info in meta.get(key, {}).items():
             fp = base / rel_posix
