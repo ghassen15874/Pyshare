@@ -132,11 +132,14 @@ def link_package_to_env(
         for section in ("console_scripts", "gui_scripts"):
             for script_name, spec in sorted(entry_points.get(section, {}).items()):
                 dst_script = env_info.bin_dir / script_name
+                wrapper = _render_entry_point_script(env_info.python_executable, spec)
                 if dst_script.exists() or dst_script.is_symlink():
+                    if dst_script.is_file() and dst_script.read_text(encoding="utf-8", errors="replace") == wrapper:
+                        linked_rel.append(f"bin/{script_name}")
+                        continue
                     raise LinkError(
                         f"Entry-point script conflict in {env_info.bin_dir}: {script_name}"
                     )
-                wrapper = _render_entry_point_script(env_info.python_executable, spec)
                 dst_script.write_text(wrapper, encoding="utf-8")
                 os.chmod(dst_script, 0o755)
                 created_abs.append(dst_script)

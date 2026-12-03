@@ -11,7 +11,7 @@ import venv
 from dataclasses import dataclass
 from pathlib import Path
 
-from packaging.tags import Tag, sys_tags
+from packaging.tags import Tag, parse_tag, sys_tags
 
 from pyshare.exceptions import ConfigError
 
@@ -171,8 +171,13 @@ def is_tag_set_compatible(wheel_tags: list[str], env_tags: list[str]) -> int | N
     """Return the lowest matching index in env_tags if compatible, else None."""
     env_rank = {tag: idx for idx, tag in enumerate(env_tags)}
     best: int | None = None
-    for wtag in wheel_tags:
-        idx = env_rank.get(wtag)
-        if idx is not None and (best is None or idx < best):
-            best = idx
+    for raw in wheel_tags:
+        try:
+            expanded = [str(t) for t in parse_tag(raw)]
+        except Exception:
+            expanded = [raw]
+        for wtag in expanded:
+            idx = env_rank.get(wtag)
+            if idx is not None and (best is None or idx < best):
+                best = idx
     return best

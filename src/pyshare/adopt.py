@@ -15,6 +15,7 @@ from email.parser import Parser
 from pathlib import Path
 
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 from pyshare.config import PyShareConfig, STORE_META_FILENAME
 from pyshare.db import ProjectRecord, RegistryDB, StorePackageRecord
@@ -506,7 +507,27 @@ def migrate_venv(
         )
         registered = True
 
-        dist_dirs = sorted(site_packages.glob("*.dist-info"))
+        # Deduplicate stale multiple .dist-info directories for the same package, keeping highest version
+        raw_dist_dirs = sorted(site_packages.glob("*.dist-info"))
+        by_canon_dist: dict[str, tuple[Version, Path]] = {}
+        for d in raw_dist_dirs:
+            meta_f = d / "METADATA"
+            if meta_f.is_file():
+                msg = Parser().parsestr(meta_f.read_text(encoding="utf-8", errors="replace"))
+                cname = canonicalize_name((msg.get("Name") or d.name.rsplit("-", 1)[0]).strip())
+                ver_str = (msg.get("Version") or "0").strip()
+            else:
+                parts = d.name[: -len(".dist-info")].rsplit("-", 1)
+                cname = canonicalize_name(parts[0])
+                ver_str = parts[1] if len(parts) > 1 else "0"
+            try:
+                parsed_v = Version(ver_str)
+            except Exception:
+                parsed_v = Version("0")
+            prev = by_canon_dist.get(cname)
+            if prev is None or parsed_v >= prev[0]:
+                by_canon_dist[cname] = (parsed_v, d)
+        dist_dirs = [pair[1] for _k, pair in sorted(by_canon_dist.items())]
         adopted_items: list[tuple[StorePackageRecord, str, list[str]]] = []
         seen_pkg_ids: set[int] = set()
         stored_count = 0

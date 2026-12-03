@@ -61,6 +61,10 @@ pyshare install --locked
 # Remove a project and garbage-collect unused store packages
 pyshare remove project-a
 pyshare gc
+
+# Scan existing virtual environments and migrate them into PyShare
+pyshare scan ~
+pyshare migrate ~ --scan --delete-old
 ```
 
 ## Directory Layout

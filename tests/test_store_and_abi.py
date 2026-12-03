@@ -70,3 +70,32 @@ def test_separate_store_entries_for_versions_and_abis(
     assert found is not None
     assert found.tag_key in (compat_native_tag, "py3-none-any")
     assert found.tag_key != incompat_native_tag
+
+
+def test_compressed_multi_platform_tag_compatibility() -> None:
+    from pyshare.env import is_tag_set_compatible
+
+    env_tags = [
+        "cp313-cp313-manylinux_2_17_x86_64",
+        "cp313-abi3-manylinux_2_17_x86_64",
+        "cp37-abi3-manylinux_2_17_x86_64",
+        "py3-none-any",
+    ]
+    assert (
+        is_tag_set_compatible(
+            ["cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64"], env_tags
+        )
+        == 0
+    )
+    assert (
+        is_tag_set_compatible(
+            ["cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64"], env_tags
+        )
+        == 2
+    )
+    assert (
+        is_tag_set_compatible(
+            ["cp313-cp313-win_amd64"], env_tags
+        )
+        is None
+    )
