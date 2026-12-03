@@ -1,0 +1,591 @@
+"""Command-line interface for PyShare."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from pyshare import __version__
+from pyshare.config import PyShareConfig, get_config
+from pyshare.db import RegistryDB
+from pyshare.exceptions import PyShareError
+from pyshare.gc import run_gc
+from pyshare.integrity import check_integrity
+from pyshare.project import ProjectManager
+from pyshare.stats import compute_storage_stats, format_bytes
+
+
+def _print_table(headers: list[str], rows: list[list[str]]) -> None:
+    """Print a cleanly aligned text table."""
+    if not rows:
+        return
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    header_line = "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
+    sep_line = "  ".join("-" * widths[i] for i in range(len(headers)))
+    print(header_line)
+    print(sep_line)
+    for row in rows:
+        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+
+
+def _cmd_create(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    proj_dir = Path(args.dir) if args.dir else None
+    rec = mgr.create_project(
+        args.name,
+        project_dir=proj_dir,
+        python=args.python,
+        init_existing=False,
+    )
+    print(f"Created project '{rec.name}'")
+    print(f"  Project dir : {rec.project_dir}")
+    print(f"  Environment : {rec.env_path}")
+    print(f"  Python      : {rec.python_version} ({rec.python_executable})")
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    cwd = Path.cwd().resolve()
+    name = args.name or cwd.name
+    rec = mgr.create_project(
+        name,
+        project_dir=cwd,
+        python=args.python,
+        init_existing=True,
+    )
+    print(f"Initialized project '{rec.name}' in {rec.project_dir}")
+    print(f"  Environment : {rec.env_path}")
+    print(f"  Python      : {rec.python_version}")
+    return 0
+
+
+def _cmd_install(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = mgr.resolve_project(project_name=args.project)
+    req_files = [Path(p) for p in (args.requirement or [])]
+
+    result = mgr.install(
+        project,
+        specs=args.packages,
+        requirements_files=req_files,
+        locked=args.locked,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        index_url=args.index_url,
+        extra_index_urls=args.extra_index_url,
+        allow_sdist=args.allow_sdist,
+        resolver=args.resolver,
+    )
+
+    print(
+        f"Resolved {result.total_packages} package(s) for '{result.project.name}' "
+        f"({result.stored_count} stored centrally, {result.reused_count} reused from store):"
+    )
+    rows = [
+        [
+            act.name,
+            act.version,
+            act.tag_key,
+            "direct" if act.is_direct else "transitive",
+            act.store_action,
+        ]
+        for act in result.actions
+    ]
+    _print_table(["Package", "Version", "Tag", "Kind", "Store"], rows)
+    if result.removed:
+        print(
+            "Unlinked superseded/removed packages: "
+            + ", ".join(f"{n}=={v}" for n, v in result.removed)
+        )
+    return 0
+
+
+def _cmd_uninstall(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = mgr.resolve_project(project_name=args.project)
+    result = mgr.uninstall(
+        project,
+        package_names=args.packages,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        index_url=args.index_url,
+        resolver=args.resolver,
+    )
+    if result.removed:
+        print(
+            f"Unlinked from '{result.project.name}': "
+            + ", ".join(f"{n}=={v}" for n, v in result.removed)
+        )
+    print(f"Remaining packages: {result.total_packages}")
+    return 0
+
+
+def _cmd_list(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = mgr.resolve_project(project_name=args.project)
+    pkgs = mgr.db.get_project_packages(project.id)
+
+    if args.json:
+        payload = {
+            "project": project.name,
+            "python_version": project.python_version,
+            "env_path": project.env_path,
+            "packages": [
+                {
+                    "name": p.store_package.name,
+                    "version": p.store_package.version,
+                    "tag": p.store_package.tag_key,
+                    "direct": p.is_direct,
+                    "spec": p.requested_spec,
+                    "size_bytes": p.store_package.total_bytes,
+                    "store_path": p.store_package.store_path,
+                }
+                for p in pkgs
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Project '{project.name}' (Python {project.python_version})")
+    if not pkgs:
+        print("No packages installed.")
+        return 0
+
+    rows = [
+        [
+            p.store_package.name,
+            p.store_package.version,
+            p.store_package.tag_key,
+            "direct" if p.is_direct else "transitive",
+            format_bytes(p.store_package.total_bytes),
+        ]
+        for p in pkgs
+    ]
+    _print_table(["Package", "Version", "Tag", "Kind", "Size"], rows)
+    return 0
+
+
+def _cmd_projects(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    projects = db.list_projects()
+    if args.json:
+        payload = [
+            {
+                "name": p.name,
+                "project_dir": p.project_dir,
+                "env_path": p.env_path,
+                "python_version": p.python_version,
+                "package_count": len(db.get_project_packages(p.id)),
+            }
+            for p in projects
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not projects:
+        print("No projects registered.")
+        return 0
+
+    rows = [
+        [
+            p.name,
+            p.python_version,
+            str(len(db.get_project_packages(p.id))),
+            p.project_dir,
+        ]
+        for p in projects
+    ]
+    _print_table(["Project", "Python", "Packages", "Directory"], rows)
+    return 0
+
+
+def _cmd_store(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    store_pkgs = db.list_store_packages()
+
+    if args.json:
+        payload = [
+            {
+                "name": sp.name,
+                "version": sp.version,
+                "tag": sp.tag_key,
+                "size_bytes": sp.total_bytes,
+                "file_count": sp.file_count,
+                "dependents": db.get_store_dependents(sp.id),
+                "store_path": sp.store_path,
+            }
+            for sp in store_pkgs
+        ]
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not store_pkgs:
+        print(f"Central store is empty ({config.store_dir}).")
+        return 0
+
+    print(f"Central store ({config.store_dir}):")
+    rows = []
+    for sp in store_pkgs:
+        deps = db.get_store_dependents(sp.id)
+        rows.append(
+            [
+                sp.name,
+                sp.version,
+                sp.tag_key,
+                str(len(deps)),
+                ", ".join(deps) if deps else "(unused)",
+                format_bytes(sp.total_bytes),
+            ]
+        )
+    _print_table(["Package", "Version", "Tag", "Refs", "Projects", "Size"], rows)
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    st = compute_storage_stats(config, db)
+
+    if args.json:
+        payload = {
+            "projects": st.project_count,
+            "store_packages": st.store_package_count,
+            "shared_packages": st.shared_package_count,
+            "unused_packages": st.unused_package_count,
+            "physical_bytes": st.physical_bytes,
+            "physical_disk_bytes": st.physical_disk_bytes,
+            "virtual_bytes": st.virtual_bytes,
+            "saved_bytes": st.saved_bytes,
+            "savings_percent": round(st.savings_percent, 2),
+            "reclaimable_bytes": st.reclaimable_bytes,
+            "cache_bytes": st.cache_bytes,
+            "packages": [
+                {
+                    "name": p.name,
+                    "version": p.version,
+                    "tag": p.tag_key,
+                    "refs": p.ref_count,
+                    "dependents": p.dependents,
+                    "physical_bytes": p.physical_bytes,
+                    "virtual_bytes": p.virtual_bytes,
+                    "saved_bytes": p.saved_bytes,
+                }
+                for p in st.packages
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print("PyShare Storage Analyzer")
+    print(f"  Home directory     : {config.home}")
+    print(f"  Projects           : {st.project_count}")
+    print(
+        f"  Store packages     : {st.store_package_count} "
+        f"({st.shared_package_count} shared, {st.unused_package_count} unused)"
+    )
+    print(f"  Physical store     : {format_bytes(st.physical_bytes)}")
+    print(f"  Without PyShare    : {format_bytes(st.virtual_bytes)}")
+    print(
+        f"  Disk space saved   : {format_bytes(st.saved_bytes)} "
+        f"({st.savings_percent:.1f}%)"
+    )
+    if st.reclaimable_bytes > 0:
+        print(
+            f"  Reclaimable (gc)   : {format_bytes(st.reclaimable_bytes)}"
+        )
+    print(f"  Wheel/tmp cache    : {format_bytes(st.cache_bytes)}")
+
+    shared = [p for p in st.packages if p.saved_bytes > 0]
+    if shared:
+        print("\nShared package savings:")
+        rows = [
+            [
+                p.name,
+                p.version,
+                str(p.ref_count),
+                format_bytes(p.physical_bytes),
+                format_bytes(p.virtual_bytes),
+                format_bytes(p.saved_bytes),
+            ]
+            for p in sorted(shared, key=lambda x: x.saved_bytes, reverse=True)
+        ]
+        _print_table(
+            ["Package", "Version", "Projects", "Physical", "Virtual", "Saved"], rows
+        )
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    report = check_integrity(
+        config, db, project_name=args.project, repair=args.repair
+    )
+
+    if args.json:
+        payload = {
+            "ok": report.ok,
+            "checked_store_packages": report.checked_store_packages,
+            "checked_projects": report.checked_projects,
+            "repaired_count": report.repaired_count,
+            "issues": [
+                {
+                    "scope": i.scope,
+                    "target": i.target,
+                    "kind": i.kind,
+                    "detail": i.detail,
+                    "repairable": i.repairable,
+                }
+                for i in report.issues
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0 if report.ok else 1
+
+    print(
+        f"Checked {report.checked_store_packages} store package(s) and "
+        f"{report.checked_projects} project(s)."
+    )
+    if args.repair and report.repaired_count > 0:
+        print(f"Repaired {report.repaired_count} project package link(s).")
+    if report.ok:
+        print("Integrity check passed: no issues found.")
+        return 0
+
+    print(f"Found {len(report.issues)} integrity issue(s):")
+    for issue in report.issues:
+        print(f"  [{issue.scope}:{issue.kind}] {issue.target}: {issue.detail}")
+    return 1
+
+
+def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    report = run_gc(
+        config, db, dry_run=args.dry_run, include_cache=args.cache
+    )
+
+    if args.json:
+        payload = {
+            "dry_run": report.dry_run,
+            "removed_packages": [
+                {
+                    "name": p.name,
+                    "version": p.version,
+                    "tag": p.tag_key,
+                    "bytes": p.total_bytes,
+                }
+                for p in report.removed_packages
+            ],
+            "reclaimed_store_bytes": report.reclaimed_store_bytes,
+            "reclaimed_cache_bytes": report.reclaimed_cache_bytes,
+            "total_reclaimed_bytes": report.total_reclaimed_bytes,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    prefix = "[dry-run] Would remove" if report.dry_run else "Removed"
+    if not report.removed_packages and report.reclaimed_cache_bytes == 0:
+        print("Nothing to clean: all store packages are currently in use.")
+        return 0
+
+    if report.removed_packages:
+        print(f"{prefix} {len(report.removed_packages)} unused store package(s):")
+        for pkg in report.removed_packages:
+            print(
+                f"  - {pkg.name}=={pkg.version} ({pkg.tag_key}) "
+                f"[{format_bytes(pkg.total_bytes)}]"
+            )
+    if report.reclaimed_cache_bytes > 0:
+        print(
+            f"{prefix} {report.removed_cache_files} cache item(s) "
+            f"[{format_bytes(report.reclaimed_cache_bytes)}]"
+        )
+    print(f"Total reclaimed: {format_bytes(report.total_reclaimed_bytes)}")
+    return 0
+
+
+def _cmd_remove(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project, unused_count = mgr.remove_project(
+        args.name, delete_dir=args.delete_dir
+    )
+    print(f"Removed project '{project.name}' and its environment ({project.env_path}).")
+    if args.delete_dir:
+        print(f"Deleted project directory: {project.project_dir}")
+    if unused_count > 0:
+        print(
+            f"{unused_count} central store package(s) are now unused. Run `pyshare gc` to reclaim space."
+        )
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = mgr.resolve_project(project_name=args.project)
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("No command provided to run.", file=sys.stderr)
+        return 2
+
+    env = os.environ.copy()
+    bin_dir = str(Path(project.env_path) / "bin")
+    env["VIRTUAL_ENV"] = project.env_path
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env.pop("PYTHONHOME", None)
+
+    proc = subprocess.run(cmd, env=env, check=False)
+    return proc.returncode
+
+
+def _cmd_env(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = mgr.resolve_project(project_name=args.project)
+    print(f"Project     : {project.name}")
+    print(f"Project dir : {project.project_dir}")
+    print(f"Environment : {project.env_path}")
+    print(f"Python      : {project.python_executable} ({project.python_version})")
+    print(f"Activate    : source {project.env_path}/bin/activate")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pyshare",
+        description="PyShare: Centralized Python package storage manager.",
+    )
+    parser.add_argument(
+        "--home",
+        help="Override PyShare home directory (default: $PYSHARE_HOME or ~/.pyshare)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # create
+    p_create = sub.add_parser("create", help="Create a new isolated PyShare project")
+    p_create.add_argument("name", help="Project name")
+    p_create.add_argument("--dir", help="Project directory (defaults to ./<name>)")
+    p_create.add_argument("--python", help="Base Python interpreter path or command")
+    p_create.set_defaults(func=_cmd_create)
+
+    # init
+    p_init = sub.add_parser("init", help="Initialize current directory as a PyShare project")
+    p_init.add_argument("name", nargs="?", help="Project name (defaults to directory name)")
+    p_init.add_argument("--python", help="Base Python interpreter path or command")
+    p_init.set_defaults(func=_cmd_init)
+
+    # install
+    p_inst = sub.add_parser("install", help="Resolve and link packages into a project")
+    p_inst.add_argument("packages", nargs="*", help="Package requirements (e.g. requests==2.32.4)")
+    p_inst.add_argument("-r", "--requirement", action="append", help="Install from requirements file")
+    p_inst.add_argument("-p", "--project", help="Target project name (defaults to nearest pyshare.json)")
+    p_inst.add_argument("--locked", action="store_true", help="Install exact versions from pyshare.lock")
+    p_inst.add_argument("-f", "--find-links", action="append", help="Local directory or URL to look for wheels")
+    p_inst.add_argument("--no-index", action="store_true", help="Ignore PyPI index (use --find-links only)")
+    p_inst.add_argument("-i", "--index-url", help="Base URL of Python Package Index")
+    p_inst.add_argument("--extra-index-url", action="append", help="Extra package index URL")
+    p_inst.add_argument("--allow-sdist", action="store_true", help="Allow building wheels from source distributions")
+    p_inst.add_argument(
+        "--resolver",
+        choices=("pip", "uv"),
+        default=os.environ.get("PYSHARE_RESOLVER", "pip"),
+        help="Dependency resolver backend (default: pip)",
+    )
+    p_inst.set_defaults(func=_cmd_install)
+
+    # uninstall
+    p_uninst = sub.add_parser("uninstall", help="Remove packages from a project")
+    p_uninst.add_argument("packages", nargs="+", help="Package name(s) to remove")
+    p_uninst.add_argument("-p", "--project", help="Target project name")
+    p_uninst.add_argument("-f", "--find-links", action="append", help="Local wheel directory")
+    p_uninst.add_argument("--no-index", action="store_true", help="Ignore PyPI index")
+    p_uninst.add_argument("-i", "--index-url", help="Base URL of Python Package Index")
+    p_uninst.add_argument(
+        "--resolver",
+        choices=("pip", "uv"),
+        default=os.environ.get("PYSHARE_RESOLVER", "pip"),
+    )
+    p_uninst.set_defaults(func=_cmd_uninstall)
+
+    # list
+    p_list = sub.add_parser("list", help="Show installed packages in a project")
+    p_list.add_argument("-p", "--project", help="Target project name")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_list.set_defaults(func=_cmd_list)
+
+    # projects
+    p_projs = sub.add_parser("projects", help="List all registered projects")
+    p_projs.add_argument("--json", action="store_true", help="Output JSON")
+    p_projs.set_defaults(func=_cmd_projects)
+
+    # store
+    p_store = sub.add_parser("store", help="Show packages in central storage")
+    p_store.add_argument("--json", action="store_true", help="Output JSON")
+    p_store.set_defaults(func=_cmd_store)
+
+    # stats
+    p_stats = sub.add_parser("stats", help="Show storage usage and disk savings")
+    p_stats.add_argument("--json", action="store_true", help="Output JSON")
+    p_stats.set_defaults(func=_cmd_stats)
+
+    # check
+    p_check = sub.add_parser("check", help="Verify store integrity and project symlinks")
+    p_check.add_argument("-p", "--project", help="Check only a specific project")
+    p_check.add_argument("--repair", action="store_true", help="Repair broken symlinks or permissions")
+    p_check.add_argument("--json", action="store_true", help="Output JSON")
+    p_check.set_defaults(func=_cmd_check)
+
+    # gc
+    p_gc = sub.add_parser("gc", help="Remove unused packages from central storage")
+    p_gc.add_argument("--dry-run", action="store_true", help="Show what would be removed without deleting")
+    p_gc.add_argument("--cache", action="store_true", help="Also clear downloaded wheel cache")
+    p_gc.add_argument("--json", action="store_true", help="Output JSON")
+    p_gc.set_defaults(func=_cmd_gc)
+
+    # remove
+    p_rem = sub.add_parser("remove", help="Remove a project and its isolated environment")
+    p_rem.add_argument("name", help="Project name to remove")
+    p_rem.add_argument("--delete-dir", action="store_true", help="Also delete the project directory")
+    p_rem.set_defaults(func=_cmd_remove)
+
+    # run
+    p_run = sub.add_parser("run", help="Run a command inside a project's virtual environment")
+    p_run.add_argument("-p", "--project", help="Target project name")
+    p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Command and arguments to execute")
+    p_run.set_defaults(func=_cmd_run)
+
+    # env
+    p_env = sub.add_parser("env", help="Show environment paths and activation command")
+    p_env.add_argument("-p", "--project", help="Target project name")
+    p_env.set_defaults(func=_cmd_env)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = get_config(args.home)
+
+    try:
+        return args.func(args, config)
+    except PyShareError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
