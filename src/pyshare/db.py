@@ -65,6 +65,25 @@ class ProjectPackageRecord:
     storage_mode: str = "shared"
 
 
+@dataclass(frozen=True)
+class InterpreterRecord:
+    id: int
+    canonical_path: str
+    executable_path: str
+    version: str
+    major_minor: str
+    implementation: str
+    architecture: str
+    soabi: str
+    platform_tag: str
+    abi_tags: list[str]
+    source: str
+    file_size: int
+    file_mtime_ns: int
+    discovered_at: str
+    verified_at: str
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,6 +129,26 @@ CREATE TABLE IF NOT EXISTS project_packages (
 CREATE INDEX IF NOT EXISTS idx_store_name_ver ON store_packages(name, version);
 CREATE INDEX IF NOT EXISTS idx_proj_pkg_project ON project_packages(project_id);
 CREATE INDEX IF NOT EXISTS idx_proj_pkg_store ON project_packages(store_package_id);
+
+CREATE TABLE IF NOT EXISTS python_interpreters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    canonical_path TEXT UNIQUE NOT NULL,
+    executable_path TEXT NOT NULL,
+    version TEXT NOT NULL,
+    major_minor TEXT NOT NULL,
+    implementation TEXT NOT NULL,
+    architecture TEXT NOT NULL,
+    soabi TEXT NOT NULL,
+    platform_tag TEXT NOT NULL,
+    abi_tags_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'discovered',
+    file_size INTEGER NOT NULL,
+    file_mtime_ns INTEGER NOT NULL,
+    discovered_at TEXT NOT NULL,
+    verified_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_python_interp_ver ON python_interpreters(major_minor, version);
 """
 
 
@@ -224,6 +263,26 @@ class RegistryDB:
             installed_at=row["installed_at"],
         )
 
+    @staticmethod
+    def _row_to_interpreter(row: sqlite3.Row) -> InterpreterRecord:
+        return InterpreterRecord(
+            id=row["id"],
+            canonical_path=row["canonical_path"],
+            executable_path=row["executable_path"],
+            version=row["version"],
+            major_minor=row["major_minor"],
+            implementation=row["implementation"],
+            architecture=row["architecture"],
+            soabi=row["soabi"],
+            platform_tag=row["platform_tag"],
+            abi_tags=json.loads(row["abi_tags_json"]),
+            source=row["source"],
+            file_size=int(row["file_size"]),
+            file_mtime_ns=int(row["file_mtime_ns"]),
+            discovered_at=row["discovered_at"],
+            verified_at=row["verified_at"],
+        )
+
     # --- Project CRUD ---
 
     def create_project(
@@ -316,6 +375,142 @@ class RegistryDB:
             if row is None:
                 raise ProjectNotFoundError(f"Project id={project_id} is not registered.")
             return self._row_to_project(row)
+
+    def update_project_python(
+        self,
+        project_id: int,
+        *,
+        python_version: str,
+        python_executable: str,
+        abi_tags: list[str],
+    ) -> ProjectRecord:
+        """Update a project's registered Python interpreter metadata atomically."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE projects
+                SET python_version = ?, python_executable = ?, abi_tags_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (python_version, python_executable, json.dumps(abi_tags), now, project_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if row is None:
+                raise ProjectNotFoundError(f"Project id={project_id} is not registered.")
+            return self._row_to_project(row)
+
+    # --- Python Interpreter Registry ---
+
+    def upsert_python_interpreter(
+        self,
+        *,
+        canonical_path: str,
+        executable_path: str,
+        version: str,
+        major_minor: str,
+        implementation: str,
+        architecture: str,
+        soabi: str,
+        platform_tag: str,
+        abi_tags: list[str],
+        source: str,
+        file_size: int,
+        file_mtime_ns: int,
+    ) -> InterpreterRecord:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM python_interpreters WHERE canonical_path = ?",
+                (canonical_path,),
+            ).fetchone()
+            if existing is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO python_interpreters (
+                        canonical_path, executable_path, version, major_minor,
+                        implementation, architecture, soabi, platform_tag,
+                        abi_tags_json, source, file_size, file_mtime_ns,
+                        discovered_at, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        canonical_path,
+                        executable_path,
+                        version,
+                        major_minor,
+                        implementation,
+                        architecture,
+                        soabi,
+                        platform_tag,
+                        json.dumps(abi_tags),
+                        source,
+                        file_size,
+                        file_mtime_ns,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM python_interpreters WHERE id = ?", (cur.lastrowid,)
+                ).fetchone()
+            else:
+                kept_source = "managed" if existing["source"] == "managed" else source
+                conn.execute(
+                    """
+                    UPDATE python_interpreters
+                    SET executable_path = ?, version = ?, major_minor = ?,
+                        implementation = ?, architecture = ?, soabi = ?, platform_tag = ?,
+                        abi_tags_json = ?, source = ?, file_size = ?, file_mtime_ns = ?,
+                        verified_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        executable_path,
+                        version,
+                        major_minor,
+                        implementation,
+                        architecture,
+                        soabi,
+                        platform_tag,
+                        json.dumps(abi_tags),
+                        kept_source,
+                        file_size,
+                        file_mtime_ns,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM python_interpreters WHERE id = ?", (existing["id"],)
+                ).fetchone()
+            assert row is not None
+            return self._row_to_interpreter(row)
+
+    def get_python_interpreter(self, canonical_path: str) -> InterpreterRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM python_interpreters WHERE canonical_path = ?",
+                (canonical_path,),
+            ).fetchone()
+            return self._row_to_interpreter(row) if row is not None else None
+
+    def list_python_interpreters(self) -> list[InterpreterRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM python_interpreters ORDER BY major_minor DESC, version DESC, canonical_path"
+            ).fetchall()
+            return [self._row_to_interpreter(r) for r in rows]
+
+    def delete_python_interpreter(self, canonical_path: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "DELETE FROM python_interpreters WHERE canonical_path = ?",
+                (canonical_path,),
+            )
+            return cur.rowcount > 0
 
     # --- Store Package CRUD ---
 

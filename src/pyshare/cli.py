@@ -19,6 +19,7 @@ from pyshare.gc import run_gc
 from pyshare.integrity import check_integrity
 from pyshare.journal import recover_pending_transactions
 from pyshare.project import ProjectManager
+from pyshare.python_manager import PythonManager, find_python_version_file, read_python_version_file
 from pyshare.stats import compute_storage_stats, format_bytes
 
 
@@ -776,6 +777,224 @@ def _cmd_lock(args: argparse.Namespace, config: PyShareConfig) -> int:
     return 0
 
 
+def _cmd_python_list(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    pmgr = PythonManager(config, db)
+    interps, stale = pmgr.list_interpreters(refresh=args.refresh)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "interpreters": [
+                        {
+                            "version": i.version,
+                            "major_minor": i.major_minor,
+                            "implementation": i.implementation,
+                            "architecture": i.architecture,
+                            "soabi": i.soabi,
+                            "platform_tag": i.platform_tag,
+                            "source": i.source,
+                            "canonical_path": i.canonical_path,
+                            "executable_path": i.executable_path,
+                        }
+                        for i in interps
+                    ],
+                    "stale_removed": stale,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if not interps:
+        print("No compatible Python (>=3.10) interpreters found.")
+        return 0
+    rows = [
+        [i.version, i.implementation, i.architecture, i.soabi, i.source, i.canonical_path]
+        for i in interps
+    ]
+    _print_table(["Version", "Impl", "Arch", "SOABI", "Source", "Canonical Path"], rows)
+    if stale:
+        print(f"Pruned {len(stale)} stale interpreter entry(ies).")
+    return 0
+
+
+def _cmd_python_discover(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    pmgr = PythonManager(config, db)
+    interps = pmgr.discover_interpreters(persist=True)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "discovered": len(interps),
+                    "interpreters": [
+                        {
+                            "version": i.version,
+                            "implementation": i.implementation,
+                            "architecture": i.architecture,
+                            "soabi": i.soabi,
+                            "platform_tag": i.platform_tag,
+                            "source": i.source,
+                            "canonical_path": i.canonical_path,
+                        }
+                        for i in interps
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print(f"Discovered and verified {len(interps)} Python interpreter(s):")
+    rows = [
+        [i.version, i.implementation, i.architecture, i.soabi, i.source, i.canonical_path]
+        for i in interps
+    ]
+    _print_table(["Version", "Impl", "Arch", "SOABI", "Source", "Canonical Path"], rows)
+    return 0
+
+
+def _cmd_python_inspect(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    pmgr = PythonManager(config, db)
+    interp = pmgr.inspect_interpreter(args.path, register=args.register)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "version": interp.version,
+                    "major_minor": interp.major_minor,
+                    "implementation": interp.implementation,
+                    "architecture": interp.architecture,
+                    "soabi": interp.soabi,
+                    "platform_tag": interp.platform_tag,
+                    "source": interp.source,
+                    "canonical_path": interp.canonical_path,
+                    "executable_path": interp.executable_path,
+                    "top_abi_tags": list(interp.abi_tags[:10]),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print(f"Python {interp.version} ({interp.implementation})")
+    print(f"  Canonical path : {interp.canonical_path}")
+    print(f"  Architecture   : {interp.architecture}")
+    print(f"  SOABI          : {interp.soabi or '(none)'}")
+    print(f"  Platform       : {interp.platform_tag}")
+    print(f"  Top ABI tag    : {interp.abi_tags[0] if interp.abi_tags else '(none)'}")
+    return 0
+
+
+def _cmd_python_show(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = _resolve_target_project(mgr, args)
+    project_dir = Path(project.project_dir)
+    pv_file = find_python_version_file(project_dir if project_dir.is_dir() else None)
+    pin_spec = read_python_version_file(pv_file) if pv_file is not None else None
+    links = mgr.db.get_project_packages(project.id)
+    native_count = sum(1 for pp in links if "none-any" not in pp.store_package.tag_key)
+    try:
+        resolved_base = str(Path(project.python_executable).resolve())
+    except OSError:
+        resolved_base = project.python_executable
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": project.name,
+                    "python_version": project.python_version,
+                    "python_executable": project.python_executable,
+                    "resolved_base_executable": resolved_base,
+                    "env_path": project.env_path,
+                    "pinned_version_file": str(pv_file) if pv_file else None,
+                    "pinned_spec": pin_spec,
+                    "installed_packages": len(links),
+                    "native_abi_packages": native_count,
+                    "top_abi_tags": list(project.abi_tags[:5]),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print(f"Project        : {project.name}")
+    print(f"Python version : {project.python_version}")
+    print(f"Venv Python    : {project.python_executable}")
+    print(f"Base Python    : {resolved_base}")
+    print(f".python-version: {pin_spec} ({pv_file})" if pin_spec else ".python-version: (none)")
+    print(f"Packages       : {len(links)} total ({native_count} native ABI)")
+    return 0
+
+
+def _cmd_python_pin(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    if args.spec is not None:
+        proj_name = args.project or args.target
+        spec = args.spec
+    else:
+        proj_name = args.project
+        spec = args.target
+    project = mgr.resolve_project(project_name=proj_name)
+    interp, pin_path = mgr.pin_project_python(project, spec)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": project.name,
+                    "pin_file": str(pin_path),
+                    "spec": spec,
+                    "resolved_version": interp.version,
+                    "canonical_path": interp.canonical_path,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    print(
+        f"Pinned '{project.name}' to Python {interp.version} ({interp.canonical_path}) in {pin_path}"
+    )
+    return 0
+
+
+def _cmd_python_switch(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    if args.spec is not None:
+        proj_name = args.project or args.target
+        spec = args.spec
+    else:
+        proj_name = args.project
+        spec = args.target
+    project = mgr.resolve_project(project_name=proj_name)
+    res = mgr.switch_project_python(project, spec, pin=args.pin)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": res.project.name,
+                    "switched": res.switched,
+                    "previous_version": res.previous_version,
+                    "new_version": res.new_interpreter.version,
+                    "canonical_path": res.new_interpreter.canonical_path,
+                    "relinked_packages": res.relinked_packages,
+                    "retargeted_store_entries": res.retargeted_store_entries,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if not res.switched:
+        print(
+            f"Project '{res.project.name}' already uses Python {res.new_interpreter.version} ({res.new_interpreter.canonical_path})."
+        )
+        return 0
+    print(
+        f"Switched '{res.project.name}' from Python {res.previous_version} -> {res.new_interpreter.version} "
+        f"({res.relinked_packages} pkg(s) verified & relinked, {res.retargeted_store_entries} ABI-retargeted)."
+    )
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace, config: PyShareConfig) -> int:
     mgr = ProjectManager(config)
     project = mgr.resolve_project(project_name=args.project)
@@ -1128,6 +1347,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_lock.add_argument("--migrate", action="store_true", help="Explicitly migrate a validated v1 lockfile to deterministic v2")
     _add_resolution_flags(p_lock)
     p_lock.set_defaults(func=_cmd_lock)
+
+    # python
+    p_py = sub.add_parser("python", help="Discover, inspect, pin, and safely switch Python interpreters")
+    py_sub = p_py.add_subparsers(dest="python_command", required=True)
+
+    p_py_list = py_sub.add_parser("list", help="List known compatible Python interpreters")
+    p_py_list.add_argument("--refresh", action="store_true", help="Re-scan standard locations and PATH")
+    p_py_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_py_list.set_defaults(func=_cmd_python_list)
+
+    p_py_disc = py_sub.add_parser("discover", help="Discover and register local Python interpreters")
+    p_py_disc.add_argument("--json", action="store_true", help="Output JSON")
+    p_py_disc.set_defaults(func=_cmd_python_discover)
+
+    p_py_insp = py_sub.add_parser("inspect", help="Validate and inspect an explicit Python executable")
+    p_py_insp.add_argument("path", help="Path to python executable")
+    p_py_insp.add_argument("--register", action="store_true", help="Register inspected interpreter in SQLite")
+    p_py_insp.add_argument("--json", action="store_true", help="Output JSON")
+    p_py_insp.set_defaults(func=_cmd_python_inspect)
+
+    p_py_show = py_sub.add_parser("show", help="Show Python interpreter details for a project")
+    p_py_show.add_argument("project_pos", nargs="?", metavar="project", help="Target project name")
+    p_py_show.add_argument("-p", "--project", help="Target project name")
+    p_py_show.add_argument("--json", action="store_true", help="Output JSON")
+    p_py_show.set_defaults(func=_cmd_python_show)
+
+    p_py_pin = py_sub.add_parser("pin", help="Pin a compatible Python version in .python-version")
+    p_py_pin.add_argument("target", help="Project name (if followed by version/path) or version/path spec")
+    p_py_pin.add_argument("spec", nargs="?", help="Python version, PEP 440 range, or executable path")
+    p_py_pin.add_argument("-p", "--project", help="Target project name")
+    p_py_pin.add_argument("--json", action="store_true", help="Output JSON")
+    p_py_pin.set_defaults(func=_cmd_python_pin)
+
+    p_py_sw = py_sub.add_parser("switch", help="Transactionally switch a project's Python interpreter with ABI validation")
+    p_py_sw.add_argument("target", help="Project name (if followed by version/path) or version/path spec")
+    p_py_sw.add_argument("spec", nargs="?", help="Target Python version, PEP 440 range, or executable path")
+    p_py_sw.add_argument("-p", "--project", help="Target project name")
+    p_py_sw.add_argument("--pin", action="store_true", help="Also write .python-version after successful switch")
+    p_py_sw.add_argument("--json", action="store_true", help="Output JSON")
+    p_py_sw.set_defaults(func=_cmd_python_switch)
 
     return parser
 

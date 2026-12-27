@@ -336,6 +336,8 @@ def _recover_locked(
                 actions.append(_recover_gc_delete(config, db, journal, entry))
             elif kind == "project_remove":
                 actions.append(_recover_project_remove(config, db, journal, entry))
+            elif kind == "python_switch":
+                actions.append(_recover_python_switch(config, db, journal, entry))
             else:
                 errors.append(f"Unknown journal kind '{kind}' in {tx_id}")
         except Exception as exc:
@@ -749,4 +751,59 @@ def _recover_project_remove(
         kind="project_remove",
         outcome="rolled_back",
         detail=f"Cleared incomplete removal journal for '{project_name}'",
+    )
+
+
+def _recover_python_switch(
+    config: PyShareConfig,
+    db: RegistryDB,
+    journal: TransactionJournal,
+    entry: dict[str, Any],
+) -> RecoveryAction:
+    tx_id = entry["tx_id"]
+    phase = entry["phase"]
+    data = entry["data"]
+    project_name = data["project_name"]
+    project_dir = Path(data["project_dir"])
+    env_path = Path(data["env_path"])
+    new_env_dir = Path(data["new_env_dir"])
+    bak_env_dir = Path(data["bak_env_dir"])
+
+    if phase == "committed_db":
+        if bak_env_dir.is_dir():
+            remove_venv(bak_env_dir)
+            fsync_dir(env_path.parent)
+        if data.get("desired_manifest"):
+            atomic_write_json_durable(
+                project_dir / MANIFEST_FILENAME, data["desired_manifest"], mode=0o644
+            )
+        if data.get("desired_lockfile"):
+            atomic_write_json_durable(
+                project_dir / LOCKFILE_FILENAME, data["desired_lockfile"], mode=0o644
+            )
+        journal.commit_and_remove(entry)
+        return RecoveryAction(
+            tx_id=tx_id,
+            kind="python_switch",
+            outcome="rolled_forward",
+            detail=f"Finalized interrupted Python switch for '{project_name}'",
+        )
+
+    # Interrupted before committed_db: restore backup venv if swapped, discard staged new_env_dir
+    if bak_env_dir.is_dir():
+        if env_path.is_dir():
+            if new_env_dir.exists():
+                remove_venv(new_env_dir)
+            os.replace(env_path, new_env_dir)
+        os.replace(bak_env_dir, env_path)
+        fsync_dir(env_path.parent)
+    if new_env_dir.is_dir():
+        remove_venv(new_env_dir)
+        fsync_dir(env_path.parent)
+    journal.commit_and_remove(entry)
+    return RecoveryAction(
+        tx_id=tx_id,
+        kind="python_switch",
+        outcome="rolled_back",
+        detail=f"Rolled back interrupted Python switch for '{project_name}', preserving prior environment",
     )

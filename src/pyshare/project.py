@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from pyshare.graph import DependencyGraph
 from pyshare.journal import (
     TransactionJournal,
     atomic_write_json_durable,
+    fsync_dir,
     recover_pending_transactions,
 )
 from pyshare.linker import (
@@ -45,7 +47,20 @@ from pyshare.lockfile import (
     write_lockfile_durable,
 )
 from pyshare.locks import LockManager
-from pyshare.metadata import MetadataIndex, PackageMetadata, TargetEnvironment
+from pyshare.metadata import (
+    MetadataIndex,
+    PackageMetadata,
+    TargetEnvironment,
+    is_python_compatible,
+    is_wheel_compatible_with_env,
+)
+from pyshare.python_manager import (
+    PythonInterpreter,
+    PythonManager,
+    find_python_version_file,
+    read_python_version_file,
+    write_python_version_file,
+)
 from pyshare.resolver import (
     ResolvedPackage,
     acquire_wheel,
@@ -95,6 +110,19 @@ class LockCheckStatus:
     diffs: list[str]
     warnings: tuple[str, ...]
     expected_v2_payload: dict
+
+
+@dataclass(frozen=True)
+class PythonSwitchResult:
+    """Result of an ABI-safe transactional interpreter switch."""
+
+    project: ProjectRecord
+    previous_version: str
+    previous_executable: str
+    new_interpreter: PythonInterpreter
+    relinked_packages: int
+    retargeted_store_entries: int
+    switched: bool = True
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -217,6 +245,7 @@ class ProjectManager:
         self.store = PackageStore(config, self.db)
         self.locks = LockManager(config)
         self.journal = TransactionJournal(config)
+        self.python_mgr = PythonManager(config, self.db)
 
     def resolve_project(
         self, project_name: str | None = None, cwd: Path | None = None
@@ -286,7 +315,14 @@ class ProjectManager:
             env_created = False
             registered = False
             try:
-                env_info = create_venv(env_path, base_python=python)
+                selected_interp, _source = self.python_mgr.select_for_project(
+                    explicit_python=python,
+                    project_dir=target_dir,
+                    register=True,
+                )
+                env_info = create_venv(
+                    env_path, base_python=selected_interp.canonical_path
+                )
                 env_created = True
                 record = self.db.create_project(
                     name=name,
@@ -1245,3 +1281,283 @@ class ProjectManager:
         with self.locks.project_lock(project.name, exclusive=True, operation="lock"):
             write_lockfile_durable(project_dir, v2_payload)
         return True, [], v2_payload
+
+    # --- P3.1 Python Version Pinning & ABI-Safe Switching ---
+
+    def pin_project_python(
+        self, project: ProjectRecord, spec: str
+    ) -> tuple[PythonInterpreter, Path]:
+        """Resolve and pin an interpreter version/spec to project/.python-version without mutating venv."""
+        project_dir = Path(project.project_dir)
+        if not project_dir.is_dir():
+            raise ConfigError(
+                f"Cannot pin interpreter for '{project.name}': project directory missing ({project_dir})."
+            )
+        interp = self.python_mgr.resolve_interpreter_spec(spec, register=True)
+        with self.locks.project_lock(project.name, exclusive=True, operation="python_pin"):
+            # Write the exact resolved version or explicit spec cleanly
+            pin_path = write_python_version_file(project_dir, str(spec).strip())
+        return interp, pin_path
+
+    def switch_project_python(
+        self,
+        project: ProjectRecord,
+        spec: str | Path,
+        *,
+        pin: bool = False,
+    ) -> PythonSwitchResult:
+        """Transactionally switch a project's Python interpreter only if all installed packages pass ABI & Python checks."""
+        recover_pending_transactions(self.config, self.db)
+
+        with self.locks.gc_shared(operation="python_switch"):
+            with self.locks.project_lock(
+                project.name, exclusive=True, operation="python_switch"
+            ):
+                proj = self.db.get_project(project.name)
+                project_dir = Path(proj.project_dir)
+                old_env_path = Path(proj.env_path)
+                target_interp = self.python_mgr.resolve_interpreter_spec(
+                    spec, register=True
+                )
+
+                current_real = ""
+                try:
+                    current_real = str(Path(proj.python_executable).resolve())
+                except OSError:
+                    current_real = proj.python_executable
+
+                if current_real == target_interp.canonical_path and old_env_path.is_dir():
+                    if pin and project_dir.is_dir():
+                        write_python_version_file(project_dir, str(spec).strip())
+                    links = self.db.get_project_packages(proj.id)
+                    return PythonSwitchResult(
+                        project=proj,
+                        previous_version=proj.python_version,
+                        previous_executable=proj.python_executable,
+                        new_interpreter=target_interp,
+                        relinked_packages=len(links),
+                        retargeted_store_entries=0,
+                        switched=False,
+                    )
+
+                links = self.db.get_project_packages(proj.id)
+                idx = MetadataIndex()
+                target_env = TargetEnvironment.for_python(
+                    target_interp.version,
+                    supported_tags=target_interp.abi_tags,
+                )
+
+                # Pre-flight validation: verify every installed package is compatible BEFORE touching existing venv
+                incompatibilities: list[str] = []
+                plan_store: list[tuple[ProjectPackageRecord, StorePackageRecord, PackageMetadata]] = []
+                retargeted = 0
+
+                for pp in links:
+                    sp = pp.store_package
+                    meta = idx.get_store_metadata(sp)
+                    if not is_python_compatible(meta.requires_python, target_interp.version):
+                        incompatibilities.append(
+                            f"{sp.name}=={sp.version}: requires Python {meta.requires_python}, incompatible with {target_interp.version}"
+                        )
+                        continue
+
+                    if pp.storage_mode == "local":
+                        rank = is_wheel_compatible_with_env(sp.wheel_tags, target_env)
+                        if rank is None:
+                            incompatibilities.append(
+                                f"{sp.name}=={sp.version} (local, {sp.tag_key}): ABI/platform tags incompatible with Python {target_interp.version}"
+                            )
+                            continue
+                        plan_store.append((pp, sp, meta))
+                        continue
+
+                    # Shared store package: reuse same entry if ABI compatible, else search central store for compatible build
+                    compat_sp = self.store.find_compatible(
+                        sp.name, sp.version, list(target_interp.abi_tags), verify=True
+                    )
+                    if compat_sp is None:
+                        incompatibilities.append(
+                            f"{sp.name}=={sp.version} ({sp.tag_key}): ABI/platform incompatible with Python {target_interp.version} and no compatible wheel exists in central store"
+                        )
+                        continue
+                    if compat_sp.id != sp.id:
+                        retargeted += 1
+                    plan_store.append((pp, compat_sp, idx.get_store_metadata(compat_sp)))
+
+                if incompatibilities:
+                    raise CompatibilityError(
+                        f"Cannot switch project '{proj.name}' from Python {proj.python_version} to {target_interp.version} ({target_interp.canonical_path}):\n  - "
+                        + "\n  - ".join(incompatibilities)
+                    )
+
+                manifest_path = project_dir / MANIFEST_FILENAME
+                previous_manifest = (
+                    read_manifest(project_dir) if manifest_path.is_file() else None
+                )
+                desired_manifest = dict(previous_manifest) if previous_manifest else None
+                if desired_manifest is not None:
+                    desired_manifest["python_version"] = target_interp.version
+
+                old_site_pkg = (
+                    inspect_python_env(old_env_path).site_packages
+                    if old_env_path.is_dir()
+                    else None
+                )
+
+                new_env_dir = (
+                    old_env_path.parent
+                    / f".switch-new-{proj.name}-{uuid.uuid4().hex[:8]}"
+                )
+                bak_env_dir = (
+                    old_env_path.parent
+                    / f".switch-bak-{proj.name}-{uuid.uuid4().hex[:8]}"
+                )
+                new_env_info = create_venv(
+                    new_env_dir, base_python=target_interp.canonical_path
+                )
+
+                tx = self.journal.begin(
+                    "python_switch",
+                    "staging_env",
+                    {
+                        "project_id": proj.id,
+                        "project_name": proj.name,
+                        "project_dir": str(project_dir),
+                        "env_path": str(old_env_path),
+                        "new_env_dir": str(new_env_dir),
+                        "bak_env_dir": str(bak_env_dir),
+                        "desired_manifest": desired_manifest,
+                    },
+                )
+
+                swapped = False
+                db_committed = False
+                try:
+                    new_links: list[tuple[int, bool, str | None, list[str], str]] = []
+                    lock_metas: list[PackageMetadata] = []
+                    lock_modes: dict[str, str] = {}
+                    lock_specs: dict[str, str | None] = {}
+
+                    for pp, target_sp, meta in plan_store:
+                        if pp.storage_mode == "local":
+                            linked_paths = copy_package_to_env_writable(
+                                target_sp, new_env_info
+                            )
+                            # Preserve modified user files from prior local environment when present
+                            if old_site_pkg is not None:
+                                for rel in pp.linked_paths:
+                                    if rel.startswith("site-packages/"):
+                                        sub = rel[len("site-packages/") :]
+                                        old_f = old_site_pkg / sub
+                                        new_f = new_env_info.site_packages / sub
+                                        if old_f.is_file() and not old_f.is_symlink():
+                                            shutil.copy2(old_f, new_f)
+                        else:
+                            linked_paths = link_package_to_env(
+                                target_sp, new_env_info
+                            )
+                        new_links.append(
+                            (
+                                target_sp.id,
+                                pp.is_direct,
+                                pp.requested_spec,
+                                linked_paths,
+                                pp.storage_mode,
+                            )
+                        )
+                        lock_metas.append(meta)
+                        lock_modes[target_sp.name] = pp.storage_mode
+                        if pp.is_direct:
+                            lock_specs[target_sp.name] = pp.requested_spec
+
+                    # Validate new environment interpreter before atomic swap
+                    verified_new = inspect_python_env(new_env_dir)
+
+                    root_reqs = (
+                        list(desired_manifest.get("dependencies", []))
+                        if desired_manifest
+                        else [
+                            (lock_specs.get(m.name) or m.name)
+                            for m in lock_metas
+                            if m.name in lock_specs
+                        ]
+                    )
+                    new_target_env = TargetEnvironment.from_env_info(verified_new)
+                    dep_graph = DependencyGraph.from_resolved(
+                        project_name=proj.name,
+                        root_requirements=root_reqs,
+                        packages=lock_metas,
+                        target_env=new_target_env,
+                        storage_modes=lock_modes,
+                    )
+                    desired_lockfile = build_lockfile_v2(
+                        project_name=proj.name,
+                        target_env=new_target_env,
+                        packages=lock_metas,
+                        graph=dep_graph,
+                        manifest=desired_manifest,
+                        storage_modes=lock_modes,
+                        direct_specs=lock_specs,
+                    )
+
+                    self.journal.advance(tx, "swapping_env", {"desired_lockfile": desired_lockfile})
+                    if old_env_path.is_dir():
+                        os.replace(old_env_path, bak_env_dir)
+                    os.replace(new_env_dir, old_env_path)
+                    fsync_dir(old_env_path.parent)
+                    swapped = True
+
+                    self.journal.advance(tx, "updating_registry")
+                    self.db.replace_project_packages(proj.id, new_links)
+                    updated_proj = self.db.update_project_python(
+                        proj.id,
+                        python_version=verified_new.python_version,
+                        python_executable=str(
+                            old_env_path / "bin" / verified_new.python_executable.name
+                        ),
+                        abi_tags=verified_new.supported_tags[:25],
+                    )
+                    db_committed = True
+                    self.journal.advance(tx, "committed_db")
+
+                    if desired_manifest is not None:
+                        _atomic_write_json(manifest_path, desired_manifest)
+                    if (project_dir / LOCKFILE_FILENAME).is_file():
+                        write_lockfile_durable(project_dir, desired_lockfile)
+                    if pin or (project_dir / ".python-version").is_file():
+                        if project_dir.is_dir():
+                            write_python_version_file(project_dir, str(spec).strip())
+
+                    if bak_env_dir.is_dir():
+                        remove_venv(bak_env_dir)
+                        fsync_dir(old_env_path.parent)
+                    self.journal.commit_and_remove(tx)
+
+                    return PythonSwitchResult(
+                        project=updated_proj,
+                        previous_version=proj.python_version,
+                        previous_executable=proj.python_executable,
+                        new_interpreter=target_interp,
+                        relinked_packages=len(new_links),
+                        retargeted_store_entries=retargeted,
+                        switched=True,
+                    )
+                except Exception:
+                    rollback_ok = True
+                    if swapped and not db_committed:
+                        try:
+                            if old_env_path.is_dir():
+                                os.replace(old_env_path, new_env_dir)
+                            if bak_env_dir.is_dir():
+                                os.replace(bak_env_dir, old_env_path)
+                            fsync_dir(old_env_path.parent)
+                        except Exception:
+                            rollback_ok = False
+                    if not db_committed and new_env_dir.is_dir():
+                        try:
+                            remove_venv(new_env_dir)
+                        except Exception:
+                            rollback_ok = False
+                    if rollback_ok and not db_committed:
+                        self.journal.commit_and_remove(tx)
+                    raise

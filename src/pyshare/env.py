@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -181,3 +182,105 @@ def is_tag_set_compatible(wheel_tags: list[str], env_tags: list[str]) -> int | N
             if idx is not None and (best is None or idx < best):
                 best = idx
     return best
+
+
+@dataclass(frozen=True)
+class ProbedInterpreter:
+    """Validated metadata returned by isolated inspection of a Python executable."""
+
+    requested_path: str
+    canonical_path: str
+    version: str
+    major_minor: str
+    implementation: str
+    architecture: str
+    soabi: str
+    platform_tag: str
+    supported_tags: list[str]
+    base_prefix: str
+
+
+_PROBE_INTERPRETER_SNIPPET = """
+import json, os, platform, sys, sysconfig
+try:
+    from packaging.tags import sys_tags
+    tags = [str(t) for t in sys_tags()]
+except Exception:
+    tags = []
+print(json.dumps({
+    "canonical": os.path.realpath(sys.executable),
+    "version": platform.python_version(),
+    "major": sys.version_info.major,
+    "minor": sys.version_info.minor,
+    "implementation": sys.implementation.name,
+    "architecture": platform.machine() or "",
+    "soabi": sysconfig.get_config_var("SOABI") or "",
+    "platform_tag": sysconfig.get_platform() or "",
+    "base_prefix": sys.base_prefix or sys.prefix,
+    "tags": tags,
+}))
+"""
+
+
+def probe_interpreter(python_exe: str | Path, *, timeout: int = 10) -> ProbedInterpreter:
+    """Validate and inspect a Python executable in isolated mode (`-I`) without mutating environments."""
+    raw = str(python_exe)
+    p = Path(raw).expanduser()
+    if not p.exists():
+        raise ConfigError(f"Python executable does not exist: {python_exe}")
+    if p.is_dir():
+        raise ConfigError(f"Expected a Python executable file, got directory: {python_exe}")
+    if not os.access(p, os.X_OK):
+        raise ConfigError(f"Python path is not executable: {python_exe}")
+
+    resolved_input = p.resolve()
+    try:
+        res = subprocess.run(
+            [str(resolved_input), "-I", "-c", _PROBE_INTERPRETER_SNIPPET],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except OSError as exc:
+        raise ConfigError(f"Failed executing Python candidate '{python_exe}': {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ConfigError(f"Timed out inspecting Python candidate '{python_exe}'") from exc
+
+    if res.returncode != 0 or not res.stdout.strip():
+        raise ConfigError(
+            f"Invalid Python interpreter '{python_exe}': "
+            f"{res.stderr.strip() or res.stdout.strip() or f'exit {res.returncode}'}"
+        )
+    try:
+        data = json.loads(res.stdout.splitlines()[-1])
+    except Exception as exc:
+        raise ConfigError(
+            f"Python candidate '{python_exe}' returned malformed inspection output: {exc}"
+        ) from exc
+
+    version = str(data.get("version") or "").strip()
+    major = int(data.get("major") or 0)
+    minor = int(data.get("minor") or 0)
+    if major < 3 or not version:
+        raise ConfigError(
+            f"Unsupported Python interpreter version '{version}' at '{python_exe}'; Python >= 3.10 required."
+        )
+
+    canonical = str(Path(data.get("canonical") or resolved_input).resolve())
+    tags = list(data.get("tags") or [])
+    if not tags:
+        tags = _derive_tags_for_interpreter(Path(canonical))
+
+    return ProbedInterpreter(
+        requested_path=str(p),
+        canonical_path=canonical,
+        version=version,
+        major_minor=f"{major}.{minor}",
+        implementation=str(data.get("implementation") or "cpython"),
+        architecture=str(data.get("architecture") or ""),
+        soabi=str(data.get("soabi") or ""),
+        platform_tag=str(data.get("platform_tag") or ""),
+        supported_tags=tags,
+        base_prefix=str(data.get("base_prefix") or ""),
+    )

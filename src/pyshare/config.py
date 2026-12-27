@@ -11,6 +11,7 @@ DEFAULT_HOME = Path("~/.pyshare")
 MANIFEST_FILENAME = "pyshare.json"
 LOCKFILE_FILENAME = "pyshare.lock"
 STORE_META_FILENAME = ".pyshare-meta.json"
+PYTHON_VERSION_FILENAME = ".python-version"
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,10 @@ class PyShareConfig:
     @property
     def environments_dir(self) -> Path:
         return self.home / "environments"
+
+    @property
+    def toolchains_dir(self) -> Path:
+        return self.home / "toolchains"
 
     @property
     def registry_dir(self) -> Path:
