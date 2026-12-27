@@ -13,7 +13,12 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
-from pyshare.config import LOCKFILE_FILENAME, MANIFEST_FILENAME, PyShareConfig
+from pyshare.config import (
+    LOCKFILE_FILENAME,
+    MANIFEST_FILENAME,
+    PYTHON_VERSION_FILENAME,
+    PyShareConfig,
+)
 from pyshare.db import ProjectPackageRecord, ProjectRecord, RegistryDB, StorePackageRecord, utc_now_iso
 from pyshare.env import EnvInfo, create_venv, inspect_python_env, is_tag_set_compatible, remove_venv
 from pyshare.exceptions import (
@@ -1416,6 +1421,11 @@ class ProjectManager:
                     new_env_dir, base_python=target_interp.canonical_path
                 )
 
+                desired_pin_spec = (
+                    str(spec).strip()
+                    if (pin or (project_dir / PYTHON_VERSION_FILENAME).is_file())
+                    else None
+                )
                 tx = self.journal.begin(
                     "python_switch",
                     "staging_env",
@@ -1427,6 +1437,11 @@ class ProjectManager:
                         "new_env_dir": str(new_env_dir),
                         "bak_env_dir": str(bak_env_dir),
                         "desired_manifest": desired_manifest,
+                        "desired_pin_spec": desired_pin_spec,
+                        "previous_python": {
+                            "version": proj.python_version,
+                            "executable": proj.python_executable,
+                        },
                     },
                 )
 
@@ -1500,7 +1515,20 @@ class ProjectManager:
                         direct_specs=lock_specs,
                     )
 
-                    self.journal.advance(tx, "swapping_env", {"desired_lockfile": desired_lockfile})
+                    desired_py_exe = str(
+                        old_env_path / "bin" / verified_new.python_executable.name
+                    )
+                    self.journal.advance(
+                        tx,
+                        "swapping_env",
+                        {
+                            "desired_lockfile": desired_lockfile,
+                            "desired_python": {
+                                "version": verified_new.python_version,
+                                "executable": desired_py_exe,
+                            },
+                        },
+                    )
                     if old_env_path.is_dir():
                         os.replace(old_env_path, bak_env_dir)
                     os.replace(new_env_dir, old_env_path)
@@ -1508,13 +1536,12 @@ class ProjectManager:
                     swapped = True
 
                     self.journal.advance(tx, "updating_registry")
-                    self.db.replace_project_packages(proj.id, new_links)
-                    updated_proj = self.db.update_project_python(
-                        proj.id,
+                    updated_proj = self.db.apply_python_switch_atomic(
+                        project_id=proj.id,
+                        tx_id=tx["tx_id"],
+                        links=new_links,
                         python_version=verified_new.python_version,
-                        python_executable=str(
-                            old_env_path / "bin" / verified_new.python_executable.name
-                        ),
+                        python_executable=desired_py_exe,
                         abi_tags=verified_new.supported_tags[:25],
                     )
                     db_committed = True
@@ -1524,9 +1551,8 @@ class ProjectManager:
                         _atomic_write_json(manifest_path, desired_manifest)
                     if (project_dir / LOCKFILE_FILENAME).is_file():
                         write_lockfile_durable(project_dir, desired_lockfile)
-                    if pin or (project_dir / ".python-version").is_file():
-                        if project_dir.is_dir():
-                            write_python_version_file(project_dir, str(spec).strip())
+                    if desired_pin_spec is not None and project_dir.is_dir():
+                        write_python_version_file(project_dir, desired_pin_spec)
 
                     if bak_env_dir.is_dir():
                         remove_venv(bak_env_dir)
@@ -1543,21 +1569,34 @@ class ProjectManager:
                         switched=True,
                     )
                 except Exception:
+                    committed_in_db = db_committed or self.db.has_committed_transaction(
+                        tx["tx_id"]
+                    )
+                    if committed_in_db:
+                        # SQLite commit is authoritative: do NOT roll back the swapped environment;
+                        # advance journal best-effort so recovery can finalize idempotently.
+                        try:
+                            self.journal.advance(tx, "committed_db")
+                        except Exception:
+                            pass
+                        raise
+
                     rollback_ok = True
-                    if swapped and not db_committed:
+                    if swapped and bak_env_dir.is_dir():
                         try:
                             if old_env_path.is_dir():
+                                if new_env_dir.exists():
+                                    remove_venv(new_env_dir)
                                 os.replace(old_env_path, new_env_dir)
-                            if bak_env_dir.is_dir():
-                                os.replace(bak_env_dir, old_env_path)
+                            os.replace(bak_env_dir, old_env_path)
                             fsync_dir(old_env_path.parent)
                         except Exception:
                             rollback_ok = False
-                    if not db_committed and new_env_dir.is_dir():
+                    if new_env_dir.is_dir() and old_env_path.is_dir():
                         try:
                             remove_venv(new_env_dir)
                         except Exception:
                             rollback_ok = False
-                    if rollback_ok and not db_committed:
+                    if rollback_ok:
                         self.journal.commit_and_remove(tx)
                     raise

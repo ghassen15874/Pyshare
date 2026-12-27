@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -15,9 +14,14 @@ from packaging.version import InvalidVersion, Version
 
 from pyshare.config import PYTHON_VERSION_FILENAME, PyShareConfig
 from pyshare.db import InterpreterRecord, RegistryDB
-from pyshare.env import ProbedInterpreter, probe_interpreter
+from pyshare.env import (
+    ProbedInterpreter,
+    detect_virtualenv_cfg,
+    probe_interpreter,
+    resolve_virtualenv_base_candidates,
+)
 from pyshare.exceptions import CompatibilityError, ConfigError
-from pyshare.journal import fsync_dir
+from pyshare.journal import atomic_write_text_durable, fsync_dir
 from pyshare.locks import LockManager
 
 _PYTHON_BIN_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
@@ -80,25 +84,6 @@ class PythonInterpreter:
         )
 
 
-def _atomic_write_text_durable(path: Path, text: str, mode: int = 0o644) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
-        fsync_dir(path.parent)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
-
-
 def _stat_signature(path: Path) -> tuple[int, int]:
     st = path.stat()
     return int(st.st_size), int(st.st_mtime_ns)
@@ -112,7 +97,6 @@ def parse_python_version_spec(raw: str) -> str:
     if any(ch in text for ch in ("\n", "\r", "\x00")):
         raise ConfigError(f"Invalid multiline/control Python specification: {raw!r}")
 
-    # Allow path-like specification
     if "/" in text or text.startswith(("~", ".")):
         return text
 
@@ -171,7 +155,7 @@ def write_python_version_file(project_dir: Path, spec: str) -> Path:
     """Validate and atomically write project_dir/.python-version."""
     normalized = parse_python_version_spec(spec)
     target = project_dir / PYTHON_VERSION_FILENAME
-    _atomic_write_text_durable(target, normalized + "\n", mode=0o644)
+    atomic_write_text_durable(target, normalized + "\n", mode=0o644)
     return target
 
 
@@ -218,6 +202,8 @@ class PythonManager:
         unique: list[tuple[Path, str]] = []
         envs_root = self.config.environments_dir.resolve()
         for d, src in dirs:
+            if detect_virtualenv_cfg(d / "python") is not None:
+                continue
             try:
                 resolved = d.resolve()
             except OSError:
@@ -233,6 +219,8 @@ class PythonManager:
 
     def _is_inside_managed_envs(self, path: Path) -> bool:
         envs_root = self.config.environments_dir.resolve()
+        if envs_root in path.expanduser().parents:
+            return True
         try:
             resolved = path.resolve()
         except OSError:
@@ -245,9 +233,27 @@ class PythonManager:
         *,
         register: bool = False,
         source: str = "explicit",
+        allow_virtualenv: bool = False,
     ) -> PythonInterpreter:
         """Validate a Python executable strictly and optionally record it in the registry."""
+        cfg_path = detect_virtualenv_cfg(python_exe)
+        if not allow_virtualenv and cfg_path is not None:
+            base_cands = resolve_virtualenv_base_candidates(
+                cfg_path, exe_name=Path(str(python_exe)).name
+            )
+            hint = f"; use base interpreter '{base_cands[0]}'" if base_cands else ""
+            raise CompatibilityError(
+                f"Python path '{python_exe}' belongs to a virtual environment "
+                f"(found '{cfg_path}'). PyShare requires a base Python interpreter{hint}."
+            )
+
         probed = probe_interpreter(python_exe)
+        if not allow_virtualenv and probed.is_virtualenv:
+            raise CompatibilityError(
+                f"Python path '{python_exe}' resolved to a virtual environment "
+                f"(prefix='{probed.prefix}', base_prefix='{probed.base_prefix}'). "
+                "PyShare requires a base Python interpreter."
+            )
         if Version(probed.version) < MIN_SUPPORTED_PYTHON:
             raise CompatibilityError(
                 f"Python {probed.version} at '{probed.canonical_path}' is unsupported; "
@@ -296,6 +302,31 @@ class PythonManager:
                 else:
                     seen_canonical[refreshed.canonical_path] = refreshed
 
+        # Preserve legitimate base interpreters referenced by any virtualenv dirs on PATH
+        path_venv_bases: list[Path] = []
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            if not entry:
+                continue
+            p_entry = Path(entry).expanduser()
+            cfg_path = detect_virtualenv_cfg(p_entry / "python")
+            if cfg_path is not None and not self._is_inside_managed_envs(p_entry):
+                path_venv_bases.extend(resolve_virtualenv_base_candidates(cfg_path))
+
+        for base_cand in path_venv_bases:
+            try:
+                resolved_base = str(base_cand.resolve())
+            except OSError:
+                continue
+            if resolved_base in seen_canonical or self._is_inside_managed_envs(base_cand):
+                continue
+            try:
+                base_interp = self.inspect_interpreter(
+                    base_cand, register=persist, source="discovered", allow_virtualenv=False
+                )
+                seen_canonical[base_interp.canonical_path] = base_interp
+            except (ConfigError, CompatibilityError):
+                continue
+
         for directory, src in self._candidate_search_dirs():
             try:
                 entries = sorted(directory.iterdir())
@@ -306,16 +337,20 @@ class PythonManager:
                     continue
                 if cand.is_dir() or not os.access(cand, os.X_OK):
                     continue
+                if self._is_inside_managed_envs(cand):
+                    continue
+                if detect_virtualenv_cfg(cand) is not None:
+                    continue
                 try:
                     resolved = str(cand.resolve())
                 except OSError:
                     continue
                 if resolved in seen_canonical:
                     continue
-                if self._is_inside_managed_envs(cand):
-                    continue
                 try:
-                    interp = self.inspect_interpreter(cand, register=persist, source=src)
+                    interp = self.inspect_interpreter(
+                        cand, register=persist, source=src, allow_virtualenv=False
+                    )
                     seen_canonical[interp.canonical_path] = interp
                 except (ConfigError, CompatibilityError):
                     continue
@@ -329,7 +364,15 @@ class PythonManager:
     def _revalidate_record(
         self, rec: InterpreterRecord, *, remove_if_missing: bool = False
     ) -> PythonInterpreter | None:
-        """Re-check executable existence and stat signature; never trust stale cached metadata."""
+        """Re-check executable existence, venv status, and stat signature; never trust stale cached metadata."""
+        if (
+            detect_virtualenv_cfg(rec.canonical_path) is not None
+            or detect_virtualenv_cfg(rec.executable_path) is not None
+        ):
+            if remove_if_missing:
+                self.db.delete_python_interpreter(rec.canonical_path)
+            return None
+
         cpath = Path(rec.canonical_path)
         if not cpath.exists() or cpath.is_dir() or not os.access(cpath, os.X_OK):
             if remove_if_missing:
@@ -467,11 +510,48 @@ class PythonManager:
 
         import sys
 
+        if default_executable is not None:
+            return (
+                self.inspect_interpreter(
+                    default_executable,
+                    register=register,
+                    source="system",
+                    allow_virtualenv=False,
+                ),
+                "default",
+            )
+
+        # Default fallback: if PyShare itself is invoked inside an activated venv,
+        # transparently resolve its base Python interpreter rather than failing or registering the venv.
+        exe_candidate = Path(sys.executable)
+        cfg_path = detect_virtualenv_cfg(exe_candidate)
+        if cfg_path is not None or Path(sys.prefix) != Path(sys.base_prefix):
+            base_candidates = (
+                resolve_virtualenv_base_candidates(cfg_path, exe_name=exe_candidate.name)
+                if cfg_path is not None
+                else []
+            )
+            base_exe = getattr(sys, "_base_executable", None)
+            if base_exe:
+                base_candidates.append(Path(base_exe))
+            for cand in base_candidates:
+                if cand.exists() and detect_virtualenv_cfg(cand) is None:
+                    try:
+                        return (
+                            self.inspect_interpreter(
+                                cand, register=register, source="system", allow_virtualenv=False
+                            ),
+                            "default",
+                        )
+                    except (ConfigError, CompatibilityError):
+                        continue
+
         return (
             self.inspect_interpreter(
-                default_executable or sys.executable,
+                sys.executable,
                 register=register,
                 source="system",
+                allow_virtualenv=False,
             ),
             "default",
         )

@@ -198,6 +198,78 @@ class ProbedInterpreter:
     platform_tag: str
     supported_tags: list[str]
     base_prefix: str
+    prefix: str = ""
+
+    @property
+    def is_virtualenv(self) -> bool:
+        return bool(
+            self.prefix
+            and self.base_prefix
+            and Path(self.prefix) != Path(self.base_prefix)
+        )
+
+
+def detect_virtualenv_cfg(python_exe: str | Path) -> Path | None:
+    """Return pyvenv.cfg path if python_exe sits inside a virtual environment, else None."""
+    raw_path = Path(str(python_exe)).expanduser()
+    candidates: list[Path] = []
+    for base in (raw_path,):
+        candidates.extend([base.parent / "pyvenv.cfg", base.parent.parent / "pyvenv.cfg"])
+    try:
+        resolved = raw_path.resolve()
+        candidates.extend([resolved.parent / "pyvenv.cfg", resolved.parent.parent / "pyvenv.cfg"])
+    except OSError:
+        pass
+
+    seen: set[Path] = set()
+    for cfg in candidates:
+        if cfg in seen:
+            continue
+        seen.add(cfg)
+        if cfg.is_file():
+            return cfg
+    return None
+
+
+def read_pyvenv_cfg(cfg_path: Path) -> dict[str, str]:
+    """Parse key = value directives from a pyvenv.cfg file safely."""
+    parsed: dict[str, str] = {}
+    try:
+        for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            parsed[key.strip().lower()] = val.strip()
+    except OSError:
+        pass
+    return parsed
+
+
+def resolve_virtualenv_base_candidates(
+    cfg_path: Path, exe_name: str = "python3"
+) -> list[Path]:
+    """Return candidate base interpreter paths referenced by a pyvenv.cfg file."""
+    meta = read_pyvenv_cfg(cfg_path)
+    candidates: list[Path] = []
+    exe_val = meta.get("executable")
+    if exe_val:
+        candidates.append(Path(exe_val).expanduser())
+    home_val = meta.get("home")
+    if home_val:
+        home_dir = Path(home_val).expanduser()
+        if home_dir.is_dir():
+            for name in (exe_name, "python3", "python"):
+                p = home_dir / name
+                if p.exists():
+                    candidates.append(p)
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand not in seen and detect_virtualenv_cfg(cand) is None:
+            seen.add(cand)
+            unique.append(cand)
+    return unique
 
 
 _PROBE_INTERPRETER_SNIPPET = """
@@ -216,6 +288,7 @@ print(json.dumps({
     "architecture": platform.machine() or "",
     "soabi": sysconfig.get_config_var("SOABI") or "",
     "platform_tag": sysconfig.get_platform() or "",
+    "prefix": sys.prefix or "",
     "base_prefix": sys.base_prefix or sys.prefix,
     "tags": tags,
 }))
@@ -283,4 +356,5 @@ def probe_interpreter(python_exe: str | Path, *, timeout: int = 10) -> ProbedInt
         platform_tag=str(data.get("platform_tag") or ""),
         supported_tags=tags,
         base_prefix=str(data.get("base_prefix") or ""),
+        prefix=str(data.get("prefix") or data.get("base_prefix") or ""),
     )

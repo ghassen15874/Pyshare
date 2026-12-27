@@ -367,15 +367,15 @@ def test_p31_switch_failure_rollback_and_crash_recovery(
     mgr.install(proj, ["pure-rb==1.0.0"], find_links=[str(wh)], no_index=True)
 
     # Simulate DB failure right after env swap -> must roll back env_path to original 3.14 venv cleanly!
-    orig_update = mgr.db.update_project_python
+    orig_update = mgr.db.apply_python_switch_atomic
 
     def boom(*args, **kwargs):
         raise RuntimeError("simulated DB failure mid python switch")
 
-    monkeypatch.setattr(mgr.db, "update_project_python", boom)
+    monkeypatch.setattr(mgr.db, "apply_python_switch_atomic", boom)
     with pytest.raises(RuntimeError, match="simulated DB failure"):
         mgr.switch_project_python(proj, "3.13")
-    monkeypatch.setattr(mgr.db, "update_project_python", orig_update)
+    monkeypatch.setattr(mgr.db, "apply_python_switch_atomic", orig_update)
 
     after_rb = mgr.db.get_project("sw-rb")
     assert after_rb.python_version.startswith("3.14")

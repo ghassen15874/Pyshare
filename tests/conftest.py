@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Callable
@@ -10,6 +13,64 @@ from typing import Callable
 import pytest
 
 from pyshare.config import PyShareConfig, get_config
+
+_MANAGED_TEST_TMP_RUN: Path | None = None
+_CREATED_TMP_PARENT: bool = False
+
+
+def _rmtree_force(root: Path) -> None:
+    """Recursively remove test temp trees, clearing read-only store permissions safely."""
+    if not root.exists():
+        return
+    for cur_root, _dirs, files in os.walk(root, followlinks=False):
+        try:
+            os.chmod(cur_root, 0o700)
+        except OSError:
+            pass
+        for fname in files:
+            fp = Path(cur_root) / fname
+            if not fp.is_symlink():
+                try:
+                    os.chmod(fp, 0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Isolate test temporary storage under $HOME/.pyshare/tmp instead of /tmp."""
+    global _MANAGED_TEST_TMP_RUN, _CREATED_TMP_PARENT
+    explicit_basetemp = getattr(config.option, "basetemp", None)
+    tmp_root = Path(
+        os.environ.get("PYSHARE_TEST_TMPDIR") or (Path.home() / ".pyshare" / "tmp")
+    ).expanduser()
+    existed_before = tmp_root.exists()
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    _CREATED_TMP_PARENT = not existed_before
+
+    run_dir = tmp_root / f"pytest-run-{os.getpid()}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _MANAGED_TEST_TMP_RUN = run_dir
+
+    os.environ["TMPDIR"] = str(run_dir)
+    tempfile.tempdir = str(run_dir)
+    if not explicit_basetemp:
+        config.option.basetemp = str(run_dir / "basetemp")
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Clean up per-run temporary test directories after successful test runs."""
+    global _MANAGED_TEST_TMP_RUN, _CREATED_TMP_PARENT
+    if _MANAGED_TEST_TMP_RUN is not None and exitstatus == 0:
+        parent = _MANAGED_TEST_TMP_RUN.parent
+        _rmtree_force(_MANAGED_TEST_TMP_RUN)
+        if _CREATED_TMP_PARENT and parent.exists():
+            try:
+                if not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+    _MANAGED_TEST_TMP_RUN = None
 
 
 @pytest.fixture()

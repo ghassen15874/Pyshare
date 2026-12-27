@@ -149,6 +149,13 @@ CREATE TABLE IF NOT EXISTS python_interpreters (
 );
 
 CREATE INDEX IF NOT EXISTS idx_python_interp_ver ON python_interpreters(major_minor, version);
+
+CREATE TABLE IF NOT EXISTS transaction_commits (
+    tx_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    project_id INTEGER NOT NULL,
+    committed_at TEXT NOT NULL
+);
 """
 
 
@@ -374,6 +381,90 @@ class RegistryDB:
             ).fetchone()
             if row is None:
                 raise ProjectNotFoundError(f"Project id={project_id} is not registered.")
+            return self._row_to_project(row)
+
+    def _write_project_packages_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        project_id: int,
+        links: list[
+            tuple[int, bool, str | None, list[str]]
+            | tuple[int, bool, str | None, list[str], str]
+        ],
+        now: str,
+    ) -> None:
+        conn.execute("DELETE FROM project_packages WHERE project_id = ?", (project_id,))
+        for item in links:
+            if len(item) == 5:
+                store_pkg_id, is_direct, requested_spec, linked_paths, storage_mode = item
+            else:
+                store_pkg_id, is_direct, requested_spec, linked_paths = item
+                storage_mode = "shared"
+            conn.execute(
+                """
+                INSERT INTO project_packages (
+                    project_id, store_package_id, is_direct,
+                    requested_spec, linked_paths_json, installed_at, storage_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    store_pkg_id,
+                    1 if is_direct else 0,
+                    requested_spec,
+                    json.dumps(linked_paths),
+                    now,
+                    storage_mode,
+                ),
+            )
+
+    def has_committed_transaction(self, tx_id: str) -> bool:
+        """Return True when a durable transaction commit marker exists in SQLite."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM transaction_commits WHERE tx_id = ?",
+                (tx_id,),
+            ).fetchone()
+            return row is not None
+
+    def apply_python_switch_atomic(
+        self,
+        *,
+        project_id: int,
+        tx_id: str,
+        links: list[
+            tuple[int, bool, str | None, list[str]]
+            | tuple[int, bool, str | None, list[str], str]
+        ],
+        python_version: str,
+        python_executable: str,
+        abi_tags: list[str],
+    ) -> ProjectRecord:
+        """Atomically commit package links, project interpreter metadata, and switch tx_id in one SQLite transaction."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            self._write_project_packages_unlocked(conn, project_id, links, now)
+            conn.execute(
+                """
+                UPDATE projects
+                SET python_version = ?, python_executable = ?, abi_tags_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (python_version, python_executable, json.dumps(abi_tags), now, project_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                raise ProjectNotFoundError(f"Project id={project_id} is not registered.")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO transaction_commits (tx_id, kind, project_id, committed_at)
+                VALUES (?, 'python_switch', ?, ?)
+                """,
+                (tx_id, project_id, now),
+            )
             return self._row_to_project(row)
 
     def update_project_python(
@@ -732,32 +823,7 @@ class RegistryDB:
         """Replace all linked package records for a project atomically."""
         now = utc_now_iso()
         with self.transaction() as conn:
-            conn.execute(
-                "DELETE FROM project_packages WHERE project_id = ?", (project_id,)
-            )
-            for item in links:
-                if len(item) == 5:
-                    store_pkg_id, is_direct, requested_spec, linked_paths, storage_mode = item
-                else:
-                    store_pkg_id, is_direct, requested_spec, linked_paths = item
-                    storage_mode = "shared"
-                conn.execute(
-                    """
-                    INSERT INTO project_packages (
-                        project_id, store_package_id, is_direct,
-                        requested_spec, linked_paths_json, installed_at, storage_mode
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        project_id,
-                        store_pkg_id,
-                        1 if is_direct else 0,
-                        requested_spec,
-                        json.dumps(linked_paths),
-                        now,
-                        storage_mode,
-                    ),
-                )
+            self._write_project_packages_unlocked(conn, project_id, links, now)
             conn.execute(
                 "UPDATE projects SET updated_at = ? WHERE id = ?",
                 (now, project_id),

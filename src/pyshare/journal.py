@@ -12,7 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pyshare.config import LOCKFILE_FILENAME, MANIFEST_FILENAME, PyShareConfig, STORE_META_FILENAME
+from pyshare.config import (
+    LOCKFILE_FILENAME,
+    MANIFEST_FILENAME,
+    PYTHON_VERSION_FILENAME,
+    PyShareConfig,
+    STORE_META_FILENAME,
+)
 from pyshare.db import RegistryDB, StorePackageRecord
 from pyshare.env import inspect_python_env, remove_venv
 from pyshare.exceptions import RecoveryError
@@ -41,16 +47,15 @@ def fsync_dir(dir_path: Path) -> None:
         os.close(fd)
 
 
-def atomic_write_json_durable(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
-    """Atomically write JSON with file and parent-directory fsync."""
+def atomic_write_text_durable(path: Path, text: str, mode: int = 0o644) -> None:
+    """Atomically write UTF-8 text with file and parent-directory fsync."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.write("\n")
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp_name, mode)
@@ -60,6 +65,11 @@ def atomic_write_json_durable(path: Path, payload: dict[str, Any], mode: int = 0
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+def atomic_write_json_durable(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
+    """Atomically write JSON with file and parent-directory fsync."""
+    atomic_write_text_durable(path, json.dumps(payload, indent=2) + "\n", mode=mode)
 
 
 @dataclass(frozen=True)
@@ -760,6 +770,7 @@ def _recover_python_switch(
     journal: TransactionJournal,
     entry: dict[str, Any],
 ) -> RecoveryAction:
+    """Reconcile an interrupted python_switch transaction using SQLite as authoritative truth."""
     tx_id = entry["tx_id"]
     phase = entry["phase"]
     data = entry["data"]
@@ -769,10 +780,57 @@ def _recover_python_switch(
     new_env_dir = Path(data["new_env_dir"])
     bak_env_dir = Path(data["bak_env_dir"])
 
-    if phase == "committed_db":
+    try:
+        db.get_project(project_name)
+        project_exists = True
+    except Exception:
+        project_exists = False
+
+    if not project_exists:
+        if new_env_dir.is_dir():
+            remove_venv(new_env_dir)
+            fsync_dir(env_path.parent)
+        if not env_path.exists() and bak_env_dir.is_dir():
+            remove_venv(bak_env_dir)
+            fsync_dir(env_path.parent)
+        journal.commit_and_remove(entry)
+        return RecoveryAction(
+            tx_id=tx_id,
+            kind="python_switch",
+            outcome="rolled_back",
+            detail=f"Project '{project_name}' no longer exists; cleaned staged switch directories",
+        )
+
+    # SQLite transaction_commits marker proves atomic commit completed even if crash occurred
+    # before journal.advance(tx, "committed_db").
+    committed_in_db = db.has_committed_transaction(tx_id)
+    is_committed = committed_in_db or (phase == "committed_db")
+
+    if is_committed:
+        if not env_path.is_dir() and new_env_dir.is_dir():
+            os.replace(new_env_dir, env_path)
+            fsync_dir(env_path.parent)
+
+        if not env_path.is_dir():
+            # Never delete bak_env_dir if it is the only remaining environment on disk.
+            raise RecoveryError(
+                f"Cannot roll forward python_switch for '{project_name}': active environment '{env_path}' is missing"
+            )
+
+        if new_env_dir.is_dir():
+            try:
+                inspect_python_env(env_path)
+            except Exception as exc:
+                raise RecoveryError(
+                    f"Cannot discard staged switch environment for '{project_name}': active environment '{env_path}' failed validation ({exc})"
+                ) from exc
+            remove_venv(new_env_dir)
+            fsync_dir(env_path.parent)
+
         if bak_env_dir.is_dir():
             remove_venv(bak_env_dir)
             fsync_dir(env_path.parent)
+
         if data.get("desired_manifest"):
             atomic_write_json_durable(
                 project_dir / MANIFEST_FILENAME, data["desired_manifest"], mode=0o644
@@ -781,29 +839,49 @@ def _recover_python_switch(
             atomic_write_json_durable(
                 project_dir / LOCKFILE_FILENAME, data["desired_lockfile"], mode=0o644
             )
+        if data.get("desired_pin_spec") and project_dir.is_dir():
+            atomic_write_text_durable(
+                project_dir / PYTHON_VERSION_FILENAME,
+                str(data["desired_pin_spec"]).strip() + "\n",
+                mode=0o644,
+            )
+
         journal.commit_and_remove(entry)
         return RecoveryAction(
             tx_id=tx_id,
             kind="python_switch",
             outcome="rolled_forward",
-            detail=f"Finalized interrupted Python switch for '{project_name}'",
+            detail=(
+                f"Finalized committed Python switch for '{project_name}' "
+                f"(phase='{phase}', db_commit_marker={committed_in_db})"
+            ),
         )
 
-    # Interrupted before committed_db: restore backup venv if swapped, discard staged new_env_dir
+    # SQLite was NOT committed -> roll back filesystem cleanly without ever deleting the only valid env.
     if bak_env_dir.is_dir():
         if env_path.is_dir():
-            if new_env_dir.exists():
+            if new_env_dir.is_dir():
                 remove_venv(new_env_dir)
             os.replace(env_path, new_env_dir)
         os.replace(bak_env_dir, env_path)
         fsync_dir(env_path.parent)
-    if new_env_dir.is_dir():
+    elif not env_path.is_dir():
+        raise RecoveryError(
+            f"Cannot roll back python_switch for '{project_name}': both '{env_path}' and backup '{bak_env_dir}' are missing"
+        )
+
+    # Discard unused staging directory only after confirming active env_path is in place.
+    if new_env_dir.is_dir() and env_path.is_dir():
         remove_venv(new_env_dir)
         fsync_dir(env_path.parent)
+
     journal.commit_and_remove(entry)
     return RecoveryAction(
         tx_id=tx_id,
         kind="python_switch",
         outcome="rolled_back",
-        detail=f"Rolled back interrupted Python switch for '{project_name}', preserving prior environment",
+        detail=(
+            f"Rolled back uncommitted Python switch for '{project_name}' at phase '{phase}', "
+            "preserving prior environment"
+        ),
     )
