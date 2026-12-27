@@ -39,6 +39,8 @@ from pyshare.lockfile import (
     build_lockfile_v2,
     check_lockfile_sync,
     load_and_validate_lockfile,
+    migrate_lockfile_v1_to_v2,
+    validate_lockfile_payload,
     verify_lockfile_artifacts,
     write_lockfile_durable,
 )
@@ -81,6 +83,18 @@ class InstallResult:
     total_packages: int
     reused_count: int
     stored_count: int
+
+
+@dataclass(frozen=True)
+class LockCheckStatus:
+    """Detailed read-only validation and sync result for an existing pyshare.lock."""
+
+    ok: bool
+    schema_version: int | None
+    package_count: int
+    diffs: list[str]
+    warnings: tuple[str, ...]
+    expected_v2_payload: dict
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -1056,19 +1070,19 @@ class ProjectManager:
         )
         return graph.explain_why(package_name)
 
-    def generate_or_check_lockfile(
+    def check_lockfile_status(
         self,
         project: ProjectRecord,
         *,
-        check_only: bool = False,
         find_links: list[str] | None = None,
         no_index: bool = False,
         index_url: str | None = None,
         extra_index_urls: list[str] | None = None,
         resolver: str = "auto",
         allow_prereleases: bool = False,
-    ) -> tuple[bool, list[str], dict]:
-        """Generate deterministic pyshare.lock v2 or verify an existing lockfile without touching env/store."""
+        strict_v2: bool = False,
+    ) -> LockCheckStatus:
+        """Read and validate existing pyshare.lock (v1 or v2) against current resolution without modifying files."""
         project_dir = Path(project.project_dir)
         manifest = read_manifest(project_dir)
         plan = self.plan_resolution(
@@ -1095,15 +1109,138 @@ class ProjectManager:
             active_extras=plan.active_extras,
         )
 
-        if check_only:
-            try:
+        try:
+            validation = load_and_validate_lockfile(
+                project_dir, expected_project=project.name
+            )
+        except Exception as exc:
+            return LockCheckStatus(
+                ok=False,
+                schema_version=None,
+                package_count=0,
+                diffs=[str(exc)],
+                warnings=(),
+                expected_v2_payload=v2_payload,
+            )
+
+        diffs = check_lockfile_sync(validation, v2_payload, strict_v2=strict_v2)
+        return LockCheckStatus(
+            ok=len(diffs) == 0,
+            schema_version=validation.schema_version,
+            package_count=len(validation.payload.get("packages", [])),
+            diffs=diffs,
+            warnings=validation.warnings,
+            expected_v2_payload=v2_payload,
+        )
+
+    def migrate_project_lockfile(self, project: ProjectRecord) -> tuple[bool, dict]:
+        """Explicitly migrate a validated v1 pyshare.lock to deterministic v2 using verified store metadata."""
+        project_dir = Path(project.project_dir)
+        env_info = inspect_python_env(Path(project.env_path))
+        target_env = TargetEnvironment.from_env_info(env_info)
+        manifest = (
+            read_manifest(project_dir)
+            if (project_dir / MANIFEST_FILENAME).is_file()
+            else None
+        )
+
+        with self.locks.gc_shared(operation="lock_migrate"):
+            with self.locks.project_lock(
+                project.name, exclusive=True, operation="lock_migrate"
+            ):
                 validation = load_and_validate_lockfile(
                     project_dir, expected_project=project.name
                 )
-            except Exception as exc:
-                return False, [str(exc)], v2_payload
-            diffs = check_lockfile_sync(validation, v2_payload)
-            return len(diffs) == 0, diffs, v2_payload
+                if validation.schema_version == 2:
+                    return False, validation.payload
+
+                verified_items = verify_lockfile_artifacts(
+                    validation, self.store, env_info
+                )
+                idx = MetadataIndex()
+                meta_by_key = {
+                    (rec.name, rec.version, rec.tag_key): idx.get_store_metadata(rec)
+                    for _entry, rec in verified_items
+                }
+
+                # Preserve storage_mode from DB/manifest alongside v1 entry data
+                links = self.db.get_project_packages(project.id)
+                db_modes = {pp.store_package.name: pp.storage_mode for pp in links}
+                if manifest:
+                    for p in manifest.get("local_packages", []):
+                        db_modes[canonicalize_name(p)] = "local"
+                v1_with_modes = dict(validation.payload)
+                patched_entries = []
+                for entry in validation.payload.get("packages", []):
+                    cname = canonicalize_name(entry["name"])
+                    copied = dict(entry)
+                    if "storage_mode" not in copied and cname in db_modes:
+                        copied["storage_mode"] = db_modes[cname]
+                    patched_entries.append(copied)
+                v1_with_modes["packages"] = patched_entries
+
+                v2_payload = migrate_lockfile_v1_to_v2(
+                    v1_with_modes,
+                    target_env,
+                    meta_by_key,
+                    manifest=manifest,
+                )
+                validate_lockfile_payload(v2_payload, expected_project=project.name)
+                write_lockfile_durable(project_dir, v2_payload)
+                return True, v2_payload
+
+    def generate_or_check_lockfile(
+        self,
+        project: ProjectRecord,
+        *,
+        check_only: bool = False,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        index_url: str | None = None,
+        extra_index_urls: list[str] | None = None,
+        resolver: str = "auto",
+        allow_prereleases: bool = False,
+        strict_v2: bool = False,
+    ) -> tuple[bool, list[str], dict]:
+        """Generate deterministic pyshare.lock v2 or verify an existing lockfile without touching env/store."""
+        if check_only:
+            status = self.check_lockfile_status(
+                project,
+                find_links=find_links,
+                no_index=no_index,
+                index_url=index_url,
+                extra_index_urls=extra_index_urls,
+                resolver=resolver,
+                allow_prereleases=allow_prereleases,
+                strict_v2=strict_v2,
+            )
+            return status.ok, status.diffs, status.expected_v2_payload
+
+        project_dir = Path(project.project_dir)
+        manifest = read_manifest(project_dir)
+        plan = self.plan_resolution(
+            project,
+            find_links=find_links,
+            no_index=no_index,
+            index_url=index_url,
+            extra_index_urls=extra_index_urls,
+            resolver=resolver,
+            allow_prereleases=allow_prereleases,
+        )
+        links = self.db.get_project_packages(project.id)
+        modes = {pp.store_package.name: pp.storage_mode for pp in links}
+        for p in manifest.get("local_packages", []):
+            modes[canonicalize_name(p)] = "local"
+
+        v2_payload = build_lockfile_v2(
+            project_name=project.name,
+            target_env=plan.target_env,
+            packages=plan.packages,
+            graph=plan.graph,
+            manifest=manifest,
+            storage_modes=modes,
+            active_extras=plan.active_extras,
+        )
 
         with self.locks.project_lock(project.name, exclusive=True, operation="lock"):
             write_lockfile_durable(project_dir, v2_payload)

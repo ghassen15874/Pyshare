@@ -190,7 +190,27 @@ def validate_lockfile_payload(data: Any, *, expected_project: str | None = None)
                 f"Duplicate package entry in lockfile: {key[0]}=={key[1]} ({key[2]})"
             )
         seen_keys.add(key)
-        if version == LOCKFILE_SCHEMA_VERSION_V2:
+        if version == LOCKFILE_SCHEMA_VERSION_V1:
+            if "wheel_sha256" in entry and entry["wheel_sha256"] is not None and not isinstance(entry["wheel_sha256"], str):
+                raise LockfileError(
+                    f"v1 lockfile entry {key[0]}=={key[1]} has invalid 'wheel_sha256' type."
+                )
+            if "wheel_sha256" not in entry:
+                raise LockfileError(
+                    f"v1 lockfile entry {key[0]}=={key[1]} is missing required field 'wheel_sha256'."
+                )
+            if "direct" in entry and not isinstance(entry["direct"], bool):
+                raise LockfileError(
+                    f"v1 lockfile entry {key[0]}=={key[1]} has non-boolean 'direct' field."
+                )
+            if "requires_dist" in entry and (
+                not isinstance(entry["requires_dist"], list)
+                or not all(isinstance(r, str) for r in entry["requires_dist"])
+            ):
+                raise LockfileError(
+                    f"v1 lockfile entry {key[0]}=={key[1]} has invalid 'requires_dist' list."
+                )
+        elif version == LOCKFILE_SCHEMA_VERSION_V2:
             if "wheel_sha256" not in entry or not isinstance(entry["wheel_sha256"], str):
                 raise LockfileError(
                     f"v2 lockfile entry {key[0]}=={key[1]} missing string 'wheel_sha256'."
@@ -216,11 +236,19 @@ def validate_lockfile_payload(data: Any, *, expected_project: str | None = None)
             )
         return LockfileValidationResult(schema_version=2, payload=data)
 
-    # Legacy v1 lockfile remains explicitly valid with warning
+    py_ver = data.get("python_version")
+    if not isinstance(py_ver, str) or not py_ver.strip():
+        raise LockfileError("v1 lockfile is missing valid 'python_version'.")
+    if "generated_at" in data and not isinstance(data.get("generated_at"), str):
+        raise LockfileError("v1 lockfile has invalid non-string 'generated_at'.")
+
+    # Legacy v1 lockfile remains explicitly valid with upgrade hint
     return LockfileValidationResult(
         schema_version=1,
         payload=data,
-        warnings=("Legacy v1 pyshare.lock format detected; run `pyshare lock` to upgrade to v2.",),
+        warnings=(
+            f"Legacy v1 pyshare.lock format detected; run `pyshare lock {proj} --migrate` to upgrade to deterministic v2.",
+        ),
     )
 
 
@@ -281,11 +309,65 @@ def verify_lockfile_artifacts(
 def check_lockfile_sync(
     validation: LockfileValidationResult,
     expected_v2_payload: dict[str, Any],
+    *,
+    strict_v2: bool = False,
 ) -> list[str]:
-    """Compare an existing validated lockfile against a newly resolved deterministic v2 lockfile."""
+    """Compare an existing validated v1 or v2 lockfile against a resolved v2 target state."""
+    if validation.schema_version == LOCKFILE_SCHEMA_VERSION_V1:
+        if strict_v2:
+            return [
+                "Lockfile uses schema_version=1; deterministic v2 format required (--require-v2)."
+            ]
+        diffs: list[str] = []
+        v1 = validation.payload
+        v1_py = str(v1.get("python_version", ""))
+        v1_mm = ".".join(v1_py.split(".")[:2])
+        exp_mm = str(expected_v2_payload.get("target", {}).get("python_version", ""))
+        if v1_mm and exp_mm and v1_mm != exp_mm:
+            diffs.append(
+                f"v1 lockfile targets Python {v1_py} ({v1_mm}), project uses {expected_v2_payload['target']['python_full_version']} ({exp_mm})."
+            )
+
+        cur_pkgs = {
+            (canonicalize_name(p["name"]), str(p["version"]), str(p["tag_key"])): p
+            for p in v1.get("packages", [])
+        }
+        exp_pkgs = {
+            (canonicalize_name(p["name"]), str(p["version"]), str(p["tag_key"])): p
+            for p in expected_v2_payload.get("packages", [])
+        }
+        if cur_pkgs.keys() != exp_pkgs.keys():
+            added = sorted(exp_pkgs.keys() - cur_pkgs.keys())
+            removed = sorted(cur_pkgs.keys() - exp_pkgs.keys())
+            if added:
+                diffs.append(
+                    "Packages in resolution missing from v1 lockfile: "
+                    + ", ".join(f"{n}=={v}" for n, v, _ in added)
+                )
+            if removed:
+                diffs.append(
+                    "Stale packages in v1 lockfile not in resolution: "
+                    + ", ".join(f"{n}=={v}" for n, v, _ in removed)
+                )
+            return diffs
+
+        for key, exp_entry in sorted(exp_pkgs.items()):
+            cur_entry = cur_pkgs[key]
+            cur_sha = cur_entry.get("wheel_sha256") or ""
+            exp_sha = exp_entry.get("wheel_sha256") or ""
+            if cur_sha and exp_sha and cur_sha != exp_sha:
+                diffs.append(
+                    f"Artifact checksum mismatch for {key[0]}=={key[1]} ({cur_sha[:12]} != {exp_sha[:12]})."
+                )
+            if "direct" in cur_entry and bool(cur_entry["direct"]) != bool(exp_entry.get("direct", False)):
+                diffs.append(
+                    f"Direct dependency status changed for {key[0]}=={key[1]}."
+                )
+        return diffs
+
     if validation.schema_version != LOCKFILE_SCHEMA_VERSION_V2:
         return [
-            f"Lockfile uses schema_version={validation.schema_version}; deterministic v2 format required."
+            f"Unsupported lockfile schema_version={validation.schema_version}."
         ]
 
     diffs: list[str] = []

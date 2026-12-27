@@ -143,7 +143,7 @@ pyshare check
 | `pyshare conflicts [project]` | Inspect and explain dependency conflicts read-only with exact dependency chains (`--json`). |
 | `pyshare graph [project]` | Display the project's validated dependency tree, cycles, and cross-project sharing (`--resolved`, `--json`). |
 | `pyshare why [project] <pkg>` | Explain every dependency chain requiring `<pkg>` in the project (`--resolved`, `--json`). |
-| `pyshare lock [project]` | Generate/upgrade deterministic v2 `pyshare.lock` (`--check` verifies lockfile sync read-only). |
+| `pyshare lock [project]` | Generate/upgrade deterministic v2 `pyshare.lock` (`--check` validates both v1 & v2 read-only; `--require-v2` rejects v1; `--migrate` upgrades v1 to v2). |
 | `pyshare uninstall <pkgs...>` | Remove direct dependencies and prune unreferenced transitive dependencies from the project. |
 | `pyshare run [-p <name>] -- <cmd>` | Execute a command inside the target project's virtual environment. |
 | `pyshare env [-p <name>]` | Display project paths, interpreter details, and venv activation command. |

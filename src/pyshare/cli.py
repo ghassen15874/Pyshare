@@ -666,9 +666,85 @@ def _cmd_why(args: argparse.Namespace, config: PyShareConfig) -> int:
 def _cmd_lock(args: argparse.Namespace, config: PyShareConfig) -> int:
     mgr = ProjectManager(config)
     project = _resolve_target_project(mgr, args)
+
+    if args.migrate:
+        if args.check:
+            print("Cannot combine --check and --migrate.", file=sys.stderr)
+            return 2
+        migrated, payload = mgr.migrate_project_lockfile(project)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "project": project.name,
+                        "migrated": migrated,
+                        "schema_version": payload.get("schema_version"),
+                        "lock_sha256": payload.get("lock_sha256"),
+                        "packages": len(payload.get("packages", [])),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if migrated:
+            print(
+                f"Migrated lockfile for '{project.name}' to v2 "
+                f"({len(payload['packages'])} pkg(s), sha256={payload['lock_sha256'][:12]})."
+            )
+        else:
+            print(
+                f"Lockfile for '{project.name}' is already v2 "
+                f"({len(payload['packages'])} pkg(s), sha256={payload['lock_sha256'][:12]})."
+            )
+        return 0
+
+    if args.check:
+        status = mgr.check_lockfile_status(
+            project,
+            find_links=args.find_links,
+            no_index=args.no_index,
+            index_url=args.index_url,
+            extra_index_urls=args.extra_index_url,
+            resolver=args.resolver,
+            allow_prereleases=args.pre,
+            strict_v2=args.require_v2,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "project": project.name,
+                        "check": True,
+                        "ok": status.ok,
+                        "schema_version": status.schema_version,
+                        "diffs": status.diffs,
+                        "warnings": list(status.warnings),
+                        "lock_sha256": status.expected_v2_payload.get("lock_sha256")
+                        if status.schema_version == 2
+                        else None,
+                        "packages": status.package_count,
+                    },
+                    indent=2,
+                )
+            )
+            return 0 if status.ok else 1
+
+        if status.ok:
+            print(
+                f"Lockfile for '{project.name}' is up to date "
+                f"(schema v{status.schema_version}, {status.package_count} pkg(s))."
+            )
+            for warn in status.warnings:
+                print(f"  warning: {warn}")
+            return 0
+        print(f"Lockfile for '{project.name}' is out of date or invalid:")
+        for d in status.diffs:
+            print(f"  - {d}")
+        return 1
+
     ok, diffs, payload = mgr.generate_or_check_lockfile(
         project,
-        check_only=args.check,
+        check_only=False,
         find_links=args.find_links,
         no_index=args.no_index,
         index_url=args.index_url,
@@ -681,7 +757,7 @@ def _cmd_lock(args: argparse.Namespace, config: PyShareConfig) -> int:
             json.dumps(
                 {
                     "project": project.name,
-                    "check": args.check,
+                    "check": False,
                     "ok": ok,
                     "diffs": diffs,
                     "schema_version": payload.get("schema_version"),
@@ -692,18 +768,6 @@ def _cmd_lock(args: argparse.Namespace, config: PyShareConfig) -> int:
             )
         )
         return 0 if ok else 1
-
-    if args.check:
-        if ok:
-            print(
-                f"Lockfile for '{project.name}' is up to date "
-                f"(schema v{payload['schema_version']}, {len(payload['packages'])} pkg(s))."
-            )
-            return 0
-        print(f"Lockfile for '{project.name}' is out of date or invalid:")
-        for d in diffs:
-            print(f"  - {d}")
-        return 1
 
     print(
         f"Updated deterministic lockfile for '{project.name}' "
@@ -1056,10 +1120,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_why.set_defaults(func=_cmd_why)
 
     # lock
-    p_lock = sub.add_parser("lock", help="Generate or verify deterministic pyshare.lock")
+    p_lock = sub.add_parser("lock", help="Generate, verify, or migrate pyshare.lock")
     p_lock.add_argument("project_pos", nargs="?", metavar="project", help="Target project name")
     p_lock.add_argument("-p", "--project", help="Target project name")
-    p_lock.add_argument("--check", action="store_true", help="Verify lockfile matches current resolution")
+    p_lock.add_argument("--check", action="store_true", help="Verify existing v1 or v2 lockfile matches current resolution")
+    p_lock.add_argument("--require-v2", action="store_true", help="Fail --check if lockfile still uses legacy v1 schema")
+    p_lock.add_argument("--migrate", action="store_true", help="Explicitly migrate a validated v1 lockfile to deterministic v2")
     _add_resolution_flags(p_lock)
     p_lock.set_defaults(func=_cmd_lock)
 
