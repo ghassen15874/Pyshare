@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import zipfile
 from dataclasses import dataclass, field
 from email.parser import Parser
@@ -139,22 +140,14 @@ class PackageMetadata:
                 continue
             if req.marker is None:
                 continue
-            # Scan AST / serialized marker tokens cleanly via string/regex match for extra == / !=
             marker_str = str(req.marker)
-            for token_prefix in ('extra == "', "extra == '"):
-                idx = 0
-                while True:
-                    pos = marker_str.find(token_prefix, idx)
-                    if pos == -1:
-                        break
-                    qchar = token_prefix[-1]
-                    start = pos + len(token_prefix)
-                    end = marker_str.find(qchar, start)
-                    if end != -1:
-                        extras.add(canonicalize_name(marker_str[start:end]))
-                        idx = end + 1
-                    else:
-                        break
+            for m in re.finditer(
+                r"""extra\s*==\s*['"]([^'"]+)['"]|['"]([^'"]+)['"]\s*==\s*extra""",
+                marker_str,
+            ):
+                ext = m.group(1) or m.group(2)
+                if ext:
+                    extras.add(canonicalize_name(ext))
         return extras
 
     def to_cache_dict(self) -> dict:
