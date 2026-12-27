@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python >=3.10" />
   <img src="https://img.shields.io/badge/platform-Linux%20(Debian%20%2F%20Ubuntu%20%2F%20Kali)-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/storage-0444%2F0555%20Immutable%20Store-10B981?style=flat-square" alt="Immutable Store" />
-  <img src="https://img.shields.io/badge/tests-53%20passed-22C55E?style=flat-square" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/tests-69%20passed-22C55E?style=flat-square" alt="Tests Passing" />
   <img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" />
 </p>
 
@@ -26,6 +26,33 @@ Modern Python workflows accumulate gigabytes of duplicated libraries across doze
 - **True project isolation:** Because links are created per file rather than per top-level directory, Python compiles `__pycache__` locally in each `venv`, namespace packages (`google.*`, `jaraco.*`) merge cleanly, and `console_scripts` wrappers point to each environment's own interpreter.
 - **Zero silent ABI mixing:** Package entries are keyed by canonical name, exact version, and PEP 425 compatibility tags so native extensions never leak across incompatible Python ABIs or platforms.
 - **Production-grade crash safety:** Mutations are guarded by process-safe `fcntl.flock` locks, SQLite `WAL` transactions, write-ahead JSON transaction journals with `fsync`, SHA-256 verification before reuse/linking, and deterministic crash recovery.
+
+---
+
+## Real-World Storage Savings
+
+Measured directly with `pyshare stats` on an active Linux workstation running **39 isolated Python projects** and **728 centrally stored packages** (`316` shared across multiple projects):
+
+| Metric | Value |
+| :--- | :--- |
+| **Isolated Projects** | **39** |
+| **Central Store Packages** | **728** (`316` shared, `0` unused) |
+| **Without PyShare (Duplicated Venvs)** | **43.92 GB** |
+| **With PyShare (Physical Central Store)** | **18.30 GB** |
+| **Total Disk Space Saved** | **25.62 GB (58.3%)** |
+
+Largest real deduplication wins (`pyshare stats`):
+
+| Package | Version | Projects | Physical | Virtual | Saved |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| `torch` | `2.12.1` | 4 | 1.05 GB | 4.21 GB | **3.16 GB** |
+| `triton` | `3.7.1` | 5 | 687.73 MB | 3.36 GB | **2.69 GB** |
+| `nvidia-cublas` | `13.1.1.3` | 5 | 569.48 MB | 2.78 GB | **2.22 GB** |
+| `nvidia-cudnn-cu13` | `9.20.0.48` | 5 | 470.94 MB | 2.30 GB | **1.84 GB** |
+| `torch` | `2.6.0` | 2 | 1.45 GB | 2.89 GB | **1.45 GB** |
+| `nvidia-cufft` | `12.0.0.61` | 5 | 274.32 MB | 1.34 GB | **1.07 GB** |
+
+> Over **58% of disk storage** is reclaimed while keeping every project isolated and intact.
 
 ---
 
@@ -47,7 +74,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete storage, locki
 | **Smart File-Level Symlinking** | Links individual distribution files into each venv's `site-packages/`, preserving per-project `__pycache__`, namespace packages, and `bin/` wrappers. |
 | **Project-Local Override Mode** | `--local <pkg>` (or switching an installed package to local mode) materializes writable project-local copies when packages modify files in place. |
 | **Strict PEP 427 Wheel Validation** | Validates `WHEEL` (`1.x`) and `METADATA`, supports `purelib`, `platlib`, and `scripts`, and explicitly rejects path traversal, archive symlinks, and unsupported `.data/headers` or `.data/data` layouts. |
-| **Dependency Resolution & Lockfiles** | Uses `pip` dry-run resolution (with optional `--resolver uv`), detects conflicts cleanly, and writes deterministic `pyshare.json` and `pyshare.lock` files. |
+| **Dependency Resolution & Deterministic Lockfiles** | Store-aware backtracking solver with conflict chain explanations (`pip` and optional `--resolver uv` fallback), generating timestamp-free SHA-256-verified v2 `pyshare.lock` files (backward compatible with v1). |
+| **Dependency Graph Inspection** | Metadata-derived graphs (`resolve`, `conflicts`, `graph`, `why`, `lock --check`) for impact analysis, cycle detection, and shared-package tracking. |
 | **Transactional Crash Recovery** | Ordered write-ahead journals (`store_ingest`, `project_install`, `project_remove`, `gc_delete`) with `fsync` durability and idempotent `pyshare recover`. |
 | **Safe Garbage Collection** | `pyshare gc` checks zero registry references and active journals, stages deletions through `cache/tmp/gc-trash-*`, and detects orphaned store directories. |
 | **Integrity Check & Self-Repair** | `pyshare check` verifies store hashes, permissions, untracked files, symlinks, manifests, and lockfiles (`--repair` restores broken links and lockfiles). |
@@ -110,7 +138,12 @@ pyshare check
 | :--- | :--- |
 | `pyshare create <name>` | Create a new managed project directory (`pyshare.json`) and isolated venv (`--dir`, `--python`). |
 | `pyshare init` | Initialize PyShare inside an existing directory (`--name`, `--python`). |
-| `pyshare install [pkgs...]` | Resolve, store, and link packages (`-r requirements.txt`, `--locked`, `--local`, `--resolver pip\|uv`, `--find-links`, `--no-index`). |
+| `pyshare install [pkgs...]` | Resolve, store, and link packages (`-r requirements.txt`, `--locked`, `--local`, `--resolver pip\|uv\|native\|auto`, `--find-links`, `--no-index`). |
+| `pyshare resolve [project]` | Resolve declared dependencies read-only and show store reuse vs. missing artifacts (`--json`). |
+| `pyshare conflicts [project]` | Inspect and explain dependency conflicts read-only with exact dependency chains (`--json`). |
+| `pyshare graph [project]` | Display the project's validated dependency tree, cycles, and cross-project sharing (`--resolved`, `--json`). |
+| `pyshare why [project] <pkg>` | Explain every dependency chain requiring `<pkg>` in the project (`--resolved`, `--json`). |
+| `pyshare lock [project]` | Generate/upgrade deterministic v2 `pyshare.lock` (`--check` verifies lockfile sync read-only). |
 | `pyshare uninstall <pkgs...>` | Remove direct dependencies and prune unreferenced transitive dependencies from the project. |
 | `pyshare run [-p <name>] -- <cmd>` | Execute a command inside the target project's virtual environment. |
 | `pyshare env [-p <name>]` | Display project paths, interpreter details, and venv activation command. |
@@ -165,12 +198,13 @@ All tests execute against isolated temporary `PYSHARE_HOME` roots and never muta
 pytest -v
 ```
 
-The test suite (**53 tests**) covers:
+The test suite (**69 tests**) covers:
 - Strict PEP 427 wheel validation & malicious archive rejection ([test_wheel.py](tests/test_wheel.py))
 - Store immutability & PEP 425 ABI/platform separation ([test_store_and_abi.py](tests/test_store_and_abi.py))
 - File-level symlinks, namespace merging & project workflows ([test_linker.py](tests/test_linker.py), [test_project_flow.py](tests/test_project_flow.py))
 - Existing venv scanning & adoption ([test_adopt.py](tests/test_adopt.py))
 - Installation failures, concurrency locks, integrity verification, durability ordering & crash recovery ([test_p1_failures.py](tests/test_p1_failures.py), [test_p1_concurrency.py](tests/test_p1_concurrency.py), [test_p1_integrity.py](tests/test_p1_integrity.py), [test_p1_recovery.py](tests/test_p1_recovery.py), [test_p1_closure.py](tests/test_p1_closure.py), [test_p1_3_remediation.py](tests/test_p1_3_remediation.py))
+- Backtracking resolution, conflict chain explanations, dependency graphs, deterministic v2 lockfiles, multi-Python ABI verification, and remote boundary audit ([test_p2_dependency_engine.py](tests/test_p2_dependency_engine.py), [test_p2_1_audit.py](tests/test_p2_1_audit.py))
 
 ---
 
