@@ -486,6 +486,232 @@ def _cmd_relocate(args: argparse.Namespace, config: PyShareConfig) -> int:
     return 0
 
 
+def _resolve_target_project(mgr: ProjectManager, args: argparse.Namespace):
+    explicit = getattr(args, "project_pos", None) or getattr(args, "project", None)
+    return mgr.resolve_project(project_name=explicit)
+
+
+def _cmd_resolve(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = _resolve_target_project(mgr, args)
+    plan = mgr.plan_resolution(
+        project,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        index_url=args.index_url,
+        extra_index_urls=args.extra_index_url,
+        resolver=args.resolver,
+        allow_prereleases=args.pre,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": plan.project_name,
+                    "python_version": plan.target_env.python_version,
+                    "total_packages": len(plan.packages),
+                    "reused_from_store": len(plan.reused_from_store),
+                    "to_acquire": len(plan.to_acquire),
+                    "packages": [
+                        {
+                            "name": p.name,
+                            "version": p.version,
+                            "tag_key": p.tag_key,
+                            "wheel_sha256": p.wheel_sha256,
+                            "source": p.source,
+                            "direct": plan.graph.nodes[p.name].direct
+                            if p.name in plan.graph.nodes
+                            else False,
+                            "extras": list(plan.active_extras.get(p.name, ())),
+                        }
+                        for p in plan.packages
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print(
+        f"Resolved {len(plan.packages)} package(s) for '{plan.project_name}' "
+        f"(Python {plan.target_env.python_version}): "
+        f"{len(plan.reused_from_store)} in central store, {len(plan.to_acquire)} to acquire"
+    )
+    rows = [
+        [
+            p.name,
+            p.version,
+            p.tag_key,
+            "direct"
+            if (p.name in plan.graph.nodes and plan.graph.nodes[p.name].direct)
+            else "transitive",
+            p.source,
+        ]
+        for p in plan.packages
+    ]
+    _print_table(["Package", "Version", "Tag", "Kind", "Source"], rows)
+    return 0
+
+
+def _cmd_conflicts(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = _resolve_target_project(mgr, args)
+    conflicts = mgr.inspect_conflicts(
+        project,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        index_url=args.index_url,
+        extra_index_urls=args.extra_index_url,
+        resolver=args.resolver,
+        allow_prereleases=args.pre,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": project.name,
+                    "ok": len(conflicts) == 0,
+                    "conflicts": [
+                        {
+                            "package": c.package,
+                            "reason_kind": c.reason_kind,
+                            "chains": list(c.chains),
+                            "message": c.message,
+                        }
+                        for c in conflicts
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0 if not conflicts else 1
+
+    if not conflicts:
+        print(f"No dependency conflicts detected for '{project.name}'.")
+        return 0
+
+    print(f"Detected {len(conflicts)} conflict(s) for '{project.name}':")
+    for c in conflicts:
+        print(f"\n[{c.reason_kind}] {c.package}:\n{c.message}")
+    return 1
+
+
+def _cmd_graph(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = _resolve_target_project(mgr, args)
+    graph = mgr.build_project_graph(
+        project,
+        from_resolved=args.resolved,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        resolver=args.resolver,
+    )
+    if args.json:
+        payload = graph.to_dict()
+        payload["shared_with_projects"] = graph.shared_with_other_projects(mgr.db)
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(graph.format_tree())
+    cycles = graph.detect_cycles()
+    if cycles:
+        print("\nDetected cycles:")
+        for cyc in cycles:
+            print("  - " + " -> ".join(cyc))
+    return 0
+
+
+def _cmd_why(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    if args.package is not None:
+        proj_name = args.project or args.target
+        pkg_name = args.package
+    else:
+        proj_name = args.project
+        pkg_name = args.target
+
+    project = mgr.resolve_project(project_name=proj_name)
+    chains = mgr.explain_package_why(
+        project,
+        pkg_name,
+        from_resolved=args.resolved,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        resolver=args.resolver,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": project.name,
+                    "package": pkg_name,
+                    "required": len(chains) > 0,
+                    "chains": chains,
+                },
+                indent=2,
+            )
+        )
+        return 0 if chains else 1
+
+    if not chains:
+        print(f"Package '{pkg_name}' is not required by '{project.name}'.")
+        return 1
+
+    print(f"Why '{pkg_name}' is required by '{project.name}':")
+    for chain in chains:
+        print("  " + " -> ".join(chain))
+    return 0
+
+
+def _cmd_lock(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    project = _resolve_target_project(mgr, args)
+    ok, diffs, payload = mgr.generate_or_check_lockfile(
+        project,
+        check_only=args.check,
+        find_links=args.find_links,
+        no_index=args.no_index,
+        index_url=args.index_url,
+        extra_index_urls=args.extra_index_url,
+        resolver=args.resolver,
+        allow_prereleases=args.pre,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": project.name,
+                    "check": args.check,
+                    "ok": ok,
+                    "diffs": diffs,
+                    "schema_version": payload.get("schema_version"),
+                    "lock_sha256": payload.get("lock_sha256"),
+                    "packages": len(payload.get("packages", [])),
+                },
+                indent=2,
+            )
+        )
+        return 0 if ok else 1
+
+    if args.check:
+        if ok:
+            print(
+                f"Lockfile for '{project.name}' is up to date "
+                f"(schema v{payload['schema_version']}, {len(payload['packages'])} pkg(s))."
+            )
+            return 0
+        print(f"Lockfile for '{project.name}' is out of date or invalid:")
+        for d in diffs:
+            print(f"  - {d}")
+        return 1
+
+    print(
+        f"Updated deterministic lockfile for '{project.name}' "
+        f"({len(payload['packages'])} pkg(s), sha256={payload['lock_sha256'][:12]})."
+    )
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace, config: PyShareConfig) -> int:
     mgr = ProjectManager(config)
     project = mgr.resolve_project(project_name=args.project)
@@ -675,7 +901,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_inst.add_argument(
         "--resolver",
-        choices=("pip", "uv"),
+        choices=("pip", "uv", "native", "auto"),
         default=os.environ.get("PYSHARE_RESOLVER", "pip"),
         help="Dependency resolver backend (default: pip)",
     )
@@ -690,7 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninst.add_argument("-i", "--index-url", help="Base URL of Python Package Index")
     p_uninst.add_argument(
         "--resolver",
-        choices=("pip", "uv"),
+        choices=("pip", "uv", "native", "auto"),
         default=os.environ.get("PYSHARE_RESOLVER", "pip"),
     )
     p_uninst.set_defaults(func=_cmd_uninstall)
@@ -777,6 +1003,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--dry-run", action="store_true", help="Show discovered venvs without modifying anything")
     p_mig.add_argument("--json", action="store_true", help="Output JSON summary")
     p_mig.set_defaults(func=_cmd_migrate)
+
+    def _add_resolution_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("-f", "--find-links", action="append", help="Local wheel directory")
+        p.add_argument("--no-index", action="store_true", help="Ignore remote PyPI index")
+        p.add_argument("-i", "--index-url", help="Base URL of Python Package Index")
+        p.add_argument("--extra-index-url", action="append", help="Extra package index URL")
+        p.add_argument(
+            "--resolver",
+            choices=("auto", "native", "pip", "uv"),
+            default="auto",
+            help="Resolver backend (default: auto)",
+        )
+        p.add_argument("--pre", action="store_true", help="Allow prerelease package versions")
+        p.add_argument("--json", action="store_true", help="Output JSON")
+
+    # resolve
+    p_res = sub.add_parser("resolve", help="Resolve project dependencies read-only")
+    p_res.add_argument("project_pos", nargs="?", metavar="project", help="Target project name")
+    p_res.add_argument("-p", "--project", help="Target project name")
+    _add_resolution_flags(p_res)
+    p_res.set_defaults(func=_cmd_resolve)
+
+    # conflicts
+    p_conf = sub.add_parser("conflicts", help="Explain detected dependency conflicts read-only")
+    p_conf.add_argument("project_pos", nargs="?", metavar="project", help="Target project name")
+    p_conf.add_argument("-p", "--project", help="Target project name")
+    _add_resolution_flags(p_conf)
+    p_conf.set_defaults(func=_cmd_conflicts)
+
+    # graph
+    p_graph = sub.add_parser("graph", help="Display a project's dependency graph read-only")
+    p_graph.add_argument("project_pos", nargs="?", metavar="project", help="Target project name")
+    p_graph.add_argument("-p", "--project", help="Target project name")
+    p_graph.add_argument("--resolved", action="store_true", help="Resolve manifest dependencies instead of reading installed links")
+    p_graph.add_argument("-f", "--find-links", action="append", help="Local wheel directory (with --resolved)")
+    p_graph.add_argument("--no-index", action="store_true", help="Ignore PyPI index (with --resolved)")
+    p_graph.add_argument("--resolver", choices=("auto", "native", "pip", "uv"), default="auto")
+    p_graph.add_argument("--json", action="store_true", help="Output JSON")
+    p_graph.set_defaults(func=_cmd_graph)
+
+    # why
+    p_why = sub.add_parser("why", help="Explain why a package is required by a project")
+    p_why.add_argument("target", help="Project name (when followed by package) or package name")
+    p_why.add_argument("package", nargs="?", help="Package name")
+    p_why.add_argument("-p", "--project", help="Target project name")
+    p_why.add_argument("--resolved", action="store_true", help="Resolve manifest dependencies read-only")
+    p_why.add_argument("-f", "--find-links", action="append", help="Local wheel directory")
+    p_why.add_argument("--no-index", action="store_true", help="Ignore PyPI index")
+    p_why.add_argument("--resolver", choices=("auto", "native", "pip", "uv"), default="auto")
+    p_why.add_argument("--json", action="store_true", help="Output JSON")
+    p_why.set_defaults(func=_cmd_why)
+
+    # lock
+    p_lock = sub.add_parser("lock", help="Generate or verify deterministic pyshare.lock")
+    p_lock.add_argument("project_pos", nargs="?", metavar="project", help="Target project name")
+    p_lock.add_argument("-p", "--project", help="Target project name")
+    p_lock.add_argument("--check", action="store_true", help="Verify lockfile matches current resolution")
+    _add_resolution_flags(p_lock)
+    p_lock.set_defaults(func=_cmd_lock)
 
     return parser
 

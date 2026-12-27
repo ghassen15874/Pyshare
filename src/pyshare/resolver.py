@@ -17,12 +17,32 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
 
 from pyshare.config import PyShareConfig
+from pyshare.db import RegistryDB
 from pyshare.env import EnvInfo
 from pyshare.exceptions import (
     CompatibilityError,
     DependencyResolutionError,
     WheelError,
 )
+from pyshare.graph import DependencyGraph
+from pyshare.metadata import (
+    MetadataIndex,
+    PackageMetadata,
+    TargetEnvironment,
+    metadata_from_wheel,
+    parse_requirement_strict,
+)
+from pyshare.solver import (
+    CompositeArtifactProvider,
+    InMemoryArtifactProvider,
+    PackageProvider,
+    ResolutionConflictError,
+    ResolutionPlan,
+    StoreArtifactProvider,
+    WheelhouseArtifactProvider,
+    resolve_with_backtracking,
+)
+from pyshare.store import PackageStore
 from pyshare.wheel import compute_sha256, make_tag_key, validate_wheel
 
 
@@ -76,6 +96,10 @@ class ResolvedPackage:
     is_wheel: bool
     is_direct: bool
     requested_spec: str | None
+    requires_python: str | None = None
+    extras: tuple[str, ...] = ()
+    wheel_tags: tuple[str, ...] = ()
+    source: str = "pip"
 
 
 @dataclass(frozen=True)
@@ -202,6 +226,180 @@ def merge_requirements(
     return list(ordered.values()), ordered
 
 
+def _can_use_local_native_solver(
+    *,
+    find_links: list[str],
+    no_index: bool,
+    index_url: str | None,
+    extra_index_urls: list[str],
+    allow_sdist: bool,
+) -> bool:
+    if allow_sdist or index_url or extra_index_urls or not no_index:
+        return False
+    for raw in find_links:
+        parsed = urlparse(raw)
+        if parsed.scheme in ("http", "https"):
+            return False
+    return True
+
+
+def _build_local_providers(
+    *,
+    config: PyShareConfig,
+    find_links: list[str],
+    store: PackageStore | None = None,
+    extra_provider: PackageProvider | None = None,
+) -> tuple[CompositeArtifactProvider, MetadataIndex]:
+    idx = MetadataIndex(config.cache_dir / "metadata")
+    if store is None:
+        db = RegistryDB(config)
+        store = PackageStore(config, db)
+    providers: list[PackageProvider] = [
+        StoreArtifactProvider(store, idx, verify_entries=True),
+        WheelhouseArtifactProvider(find_links, idx),
+    ]
+    if extra_provider is not None:
+        providers.append(extra_provider)
+    return CompositeArtifactProvider(providers), idx
+
+
+def _extract_direct_url_metadata(
+    requirements: Sequence[str], idx: MetadataIndex
+) -> dict[str, PackageMetadata]:
+    overrides: dict[str, PackageMetadata] = {}
+    for raw in requirements:
+        req = parse_requirement_strict(raw)
+        if req.url:
+            parsed = urlparse(req.url)
+            local_whl = Path(unquote(parsed.path))
+            meta = idx.get_wheel_metadata(local_whl)
+            overrides[canonicalize_name(req.name)] = meta
+    return overrides
+
+
+def resolve_plan(
+    *,
+    project_name: str,
+    requirements: list[str],
+    env_info: EnvInfo,
+    config: PyShareConfig,
+    store: PackageStore | None = None,
+    find_links: list[str] | None = None,
+    no_index: bool = False,
+    index_url: str | None = None,
+    extra_index_urls: list[str] | None = None,
+    allow_sdist: bool = False,
+    resolver: str = "auto",
+    allow_prereleases: bool = False,
+) -> ResolutionPlan:
+    """Resolve dependencies into a full ResolutionPlan with graph and store reuse summary."""
+    target_env = TargetEnvironment.from_env_info(env_info)
+    if not requirements:
+        empty_graph = DependencyGraph(project_name, {}, [])
+        return ResolutionPlan(
+            project_name=project_name,
+            target_env=target_env,
+            root_requirements=(),
+            packages=(),
+            graph=empty_graph,
+            active_extras={},
+            reused_from_store=(),
+            to_acquire=(),
+        )
+
+    fl_list = list(find_links or [])
+    ei_list = list(extra_index_urls or [])
+    provider, idx = _build_local_providers(config=config, find_links=fl_list, store=store)
+    url_overrides = _extract_direct_url_metadata(requirements, idx)
+
+    if resolver == "native" or _can_use_local_native_solver(
+        find_links=fl_list,
+        no_index=no_index,
+        index_url=index_url,
+        extra_index_urls=ei_list,
+        allow_sdist=allow_sdist,
+    ):
+        return resolve_with_backtracking(
+            project_name=project_name,
+            root_requirements=requirements,
+            provider=provider,
+            target_env=target_env,
+            allow_prereleases=allow_prereleases,
+            direct_urls=url_overrides,
+        )
+
+    if resolver == "auto":
+        # Store-first offline attempt; only fall back to remote index when missing local artifacts.
+        try:
+            return resolve_with_backtracking(
+                project_name=project_name,
+                root_requirements=requirements,
+                provider=provider,
+                target_env=target_env,
+                allow_prereleases=allow_prereleases,
+                direct_urls=url_overrides,
+            )
+        except ResolutionConflictError as exc:
+            if not exc.missing_packages:
+                raise
+
+    # Remote / pip / uv resolution fallback converted cleanly into ResolutionPlan
+    resolved = resolve_dependencies(
+        requirements=requirements,
+        env_info=env_info,
+        config=config,
+        find_links=fl_list,
+        no_index=no_index,
+        index_url=index_url,
+        extra_index_urls=ei_list,
+        allow_sdist=allow_sdist,
+        resolver=resolver if resolver in ("pip", "uv") else "pip",
+        store=store,
+        allow_prereleases=allow_prereleases,
+    )
+    if store is None:
+        store = PackageStore(config, RegistryDB(config))
+    metas: list[PackageMetadata] = []
+    for rpkg in resolved:
+        sp_match = store.find_compatible(
+            rpkg.name, rpkg.version, env_info.supported_tags, verify=True
+        )
+        if sp_match is not None:
+            metas.append(idx.get_store_metadata(sp_match))
+        else:
+            metas.append(
+                PackageMetadata(
+                    name=rpkg.name,
+                    raw_name=rpkg.name,
+                    version=rpkg.version,
+                    tag_key=rpkg.tag_key or "unknown",
+                    wheel_tags=rpkg.wheel_tags or ((rpkg.tag_key,) if rpkg.tag_key else ()),
+                    wheel_filename=rpkg.wheel_filename or "",
+                    wheel_sha256=rpkg.sha256 or "",
+                    requires_python=rpkg.requires_python,
+                    requires_dist=tuple(rpkg.requires_dist),
+                    source="wheel" if rpkg.download_url.startswith("file://") else "remote",
+                    source_path=rpkg.download_url or None,
+                )
+            )
+    graph = DependencyGraph.from_resolved(
+        project_name=project_name,
+        root_requirements=requirements,
+        packages=metas,
+        target_env=target_env,
+    )
+    return ResolutionPlan(
+        project_name=project_name,
+        target_env=target_env,
+        root_requirements=tuple(r.strip() for r in requirements if r.strip()),
+        packages=tuple(metas),
+        graph=graph,
+        active_extras={n.name: n.active_extras for n in graph.nodes.values()},
+        reused_from_store=tuple(m for m in metas if m.source == "store"),
+        to_acquire=tuple(m for m in metas if m.source != "store"),
+    )
+
+
 def resolve_dependencies(
     requirements: list[str],
     env_info: EnvInfo,
@@ -213,20 +411,89 @@ def resolve_dependencies(
     extra_index_urls: list[str] | None = None,
     allow_sdist: bool = False,
     resolver: str = "pip",
+    store: PackageStore | None = None,
+    allow_prereleases: bool = False,
 ) -> list[ResolvedPackage]:
     """Resolve full dependency graph for a project environment."""
     if not requirements:
         return []
+
+    fl_list = list(find_links or [])
+    ei_list = list(extra_index_urls or [])
+
+    if resolver == "native" or (
+        resolver in ("pip", "auto")
+        and _can_use_local_native_solver(
+            find_links=fl_list,
+            no_index=no_index,
+            index_url=index_url,
+            extra_index_urls=ei_list,
+            allow_sdist=allow_sdist,
+        )
+    ):
+        provider, idx = _build_local_providers(
+            config=config, find_links=fl_list, store=store
+        )
+        url_overrides = _extract_direct_url_metadata(requirements, idx)
+        target_env = TargetEnvironment.from_env_info(env_info)
+        try:
+            plan = resolve_with_backtracking(
+                project_name="project",
+                root_requirements=requirements,
+                provider=provider,
+                target_env=target_env,
+                allow_prereleases=allow_prereleases,
+                direct_urls=url_overrides,
+            )
+            direct_map = {
+                canonicalize_name(parse_requirement_strict(r).name): r.strip()
+                for r in requirements
+            }
+            resolved_out: list[ResolvedPackage] = []
+            for pkg in plan.packages:
+                dl_url = ""
+                if pkg.source == "wheel" and pkg.source_path:
+                    dl_url = Path(pkg.source_path).as_uri()
+                node = plan.graph.nodes.get(pkg.name)
+                resolved_out.append(
+                    ResolvedPackage(
+                        name=pkg.name,
+                        version=pkg.version,
+                        tag_key=pkg.tag_key,
+                        wheel_filename=pkg.wheel_filename,
+                        download_url=dl_url,
+                        sha256=pkg.wheel_sha256 or None,
+                        requires_dist=list(pkg.requires_dist),
+                        is_wheel=True,
+                        is_direct=node.direct if node else (pkg.name in direct_map),
+                        requested_spec=node.requested_spec if node else direct_map.get(pkg.name),
+                        requires_python=pkg.requires_python,
+                        extras=node.active_extras if node else (),
+                        wheel_tags=pkg.wheel_tags,
+                        source=pkg.source,
+                    )
+                )
+            return resolved_out
+        except ResolutionConflictError:
+            if resolver == "native" or not _can_use_local_native_solver(
+                find_links=fl_list,
+                no_index=no_index,
+                index_url=index_url,
+                extra_index_urls=ei_list,
+                allow_sdist=allow_sdist,
+            ):
+                raise
+            raise
 
     if resolver == "uv":
         return _resolve_with_uv_then_pip(
             requirements=requirements,
             env_info=env_info,
             config=config,
-            find_links=find_links or [],
+            find_links=fl_list,
             no_index=no_index,
             index_url=index_url,
-            extra_index_urls=extra_index_urls or [],
+            extra_index_urls=ei_list,
             allow_sdist=allow_sdist,
         )
     if resolver not in ("pip", "auto"):
@@ -236,10 +503,10 @@ def resolve_dependencies(
         requirements=requirements,
         env_info=env_info,
         config=config,
-        find_links=find_links or [],
+        find_links=fl_list,
         no_index=no_index,
         index_url=index_url,
-        extra_index_urls=extra_index_urls or [],
+        extra_index_urls=ei_list,
         allow_sdist=allow_sdist,
     )
 

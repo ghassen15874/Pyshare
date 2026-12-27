@@ -55,3 +55,7 @@ class TransactionError(PyShareError):
 
 class RecoveryError(PyShareError):
     """Raised when crash recovery encounters unrecoverable state."""
+
+
+class LockfileError(PyShareError):
+    """Raised when a project lockfile is invalid, corrupt, or inconsistent."""

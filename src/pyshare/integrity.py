@@ -14,7 +14,9 @@ from pyshare.env import inspect_python_env
 from pyshare.gc import _find_orphaned_store_dirs
 from pyshare.journal import TransactionJournal, atomic_write_json_durable, recover_pending_transactions
 from pyshare.linker import copy_package_to_env_writable, link_package_to_env
+from pyshare.lockfile import build_lockfile_v2, validate_lockfile_payload
 from pyshare.locks import LockManager, is_pid_alive
+from pyshare.metadata import MetadataIndex, TargetEnvironment
 from pyshare.wheel import compute_sha256
 
 
@@ -537,35 +539,45 @@ def _verify_project(
                 )
             )
 
-    # Verify project lockfile matches DB package set
+    # Verify project lockfile matches DB package set and schema invariants
     lock_path = project_dir / LOCKFILE_FILENAME
     expected_pkg_keys = {(pp.store_package.name, pp.store_package.version, pp.store_package.tag_key) for pp in links}
     if lock_path.is_file():
+        def _rebuild_lock() -> None:
+            idx = MetadataIndex()
+            target_env = TargetEnvironment.from_env_info(env_info)
+            metas = [idx.get_store_metadata(pp.store_package) for pp in links]
+            direct_specs = {
+                pp.store_package.name: pp.requested_spec
+                for pp in links
+                if pp.is_direct
+            }
+            modes = {pp.store_package.name: pp.storage_mode for pp in links}
+            mdata_manifest = (
+                json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest_path.is_file()
+                else None
+            )
+            repaired_payload = build_lockfile_v2(
+                project_name=proj.name,
+                target_env=target_env,
+                packages=metas,
+                manifest=mdata_manifest,
+                storage_modes=modes,
+                direct_specs=direct_specs,
+            )
+            atomic_write_json_durable(lock_path, repaired_payload, mode=0o644)
+
         try:
             lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+            validated = validate_lockfile_payload(lock_data, expected_project=proj.name)
             lock_keys = {
                 (e["name"], e["version"], e["tag_key"])
-                for e in lock_data.get("packages", [])
+                for e in validated.payload.get("packages", [])
             }
             if lock_keys != expected_pkg_keys:
                 if repair:
-                    lock_entries = [
-                        {
-                            "name": pp.store_package.name,
-                            "version": pp.store_package.version,
-                            "tag_key": pp.store_package.tag_key,
-                            "wheel_filename": pp.store_package.wheel_filename,
-                            "wheel_sha256": pp.store_package.wheel_sha256,
-                            "direct": pp.is_direct,
-                            "requested_spec": pp.requested_spec,
-                            "requires_dist": [],
-                        }
-                        for pp in links
-                    ]
-                    lock_data["packages"] = sorted(
-                        lock_entries, key=lambda e: (e["name"], e["version"])
-                    )
-                    atomic_write_json_durable(lock_path, lock_data, mode=0o644)
+                    _rebuild_lock()
                     repaired += 1
                 else:
                     issues.append(
@@ -578,14 +590,29 @@ def _verify_project(
                         )
                     )
         except Exception as exc:
-            issues.append(
-                IntegrityIssue(
-                    scope="project",
-                    target=proj.name,
-                    kind="lockfile_mismatch",
-                    detail=f"Corrupt lockfile {lock_path}: {exc}",
-                    repairable=True,
+            if repair:
+                try:
+                    _rebuild_lock()
+                    repaired += 1
+                except Exception:
+                    issues.append(
+                        IntegrityIssue(
+                            scope="project",
+                            target=proj.name,
+                            kind="lockfile_mismatch",
+                            detail=f"Corrupt lockfile {lock_path}: {exc}",
+                            repairable=True,
+                        )
+                    )
+            else:
+                issues.append(
+                    IntegrityIssue(
+                        scope="project",
+                        target=proj.name,
+                        kind="lockfile_mismatch",
+                        detail=f"Corrupt lockfile {lock_path}: {exc}",
+                        repairable=True,
+                    )
                 )
-            )
 
     return issues, repaired

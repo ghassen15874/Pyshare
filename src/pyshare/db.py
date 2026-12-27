@@ -381,12 +381,20 @@ class RegistryDB:
             ).fetchone()
             return self._row_to_store_pkg(row) if row is not None else None
 
-    def find_store_candidates(self, name: str, version: str) -> list[StorePackageRecord]:
+    def find_store_candidates(
+        self, name: str, version: str | None = None
+    ) -> list[StorePackageRecord]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM store_packages WHERE name = ? AND version = ?",
-                (name, version),
-            ).fetchall()
+            if version is None:
+                rows = conn.execute(
+                    "SELECT * FROM store_packages WHERE name = ?",
+                    (name,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM store_packages WHERE name = ? AND version = ?",
+                    (name, version),
+                ).fetchall()
             return [self._row_to_store_pkg(r) for r in rows]
 
     def list_store_packages(self) -> list[StorePackageRecord]:

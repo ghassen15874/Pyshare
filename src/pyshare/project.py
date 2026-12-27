@@ -23,6 +23,7 @@ from pyshare.exceptions import (
     ProjectNotFoundError,
     StoreError,
 )
+from pyshare.graph import DependencyGraph
 from pyshare.journal import (
     TransactionJournal,
     atomic_write_json_durable,
@@ -34,7 +35,15 @@ from pyshare.linker import (
     link_package_to_env,
     unlink_paths_from_env,
 )
+from pyshare.lockfile import (
+    build_lockfile_v2,
+    check_lockfile_sync,
+    load_and_validate_lockfile,
+    verify_lockfile_artifacts,
+    write_lockfile_durable,
+)
 from pyshare.locks import LockManager
+from pyshare.metadata import MetadataIndex, PackageMetadata, TargetEnvironment
 from pyshare.resolver import (
     ResolvedPackage,
     acquire_wheel,
@@ -42,7 +51,9 @@ from pyshare.resolver import (
     parse_requirement_str,
     parse_requirements_file,
     resolve_dependencies,
+    resolve_plan,
 )
+from pyshare.solver import ConflictDetail, ResolutionConflictError, ResolutionPlan
 from pyshare.store import PackageStore
 
 _PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -116,24 +127,60 @@ def write_lockfile(
     project_name: str,
     python_version: str,
     entries: list[dict],
+    *,
+    target_env: TargetEnvironment | None = None,
+    manifest: dict | None = None,
 ) -> None:
-    _atomic_write_json(
-        project_dir / LOCKFILE_FILENAME,
-        {
-            "schema_version": 1,
-            "project": project_name,
-            "python_version": python_version,
-            "generated_at": utc_now_iso(),
-            "packages": sorted(entries, key=lambda e: (e["name"], e["version"])),
-        },
+    """Write a deterministic v2 lockfile cleanly from package entries."""
+    env_target = target_env or TargetEnvironment.for_python(python_version)
+    metas: list[PackageMetadata] = []
+    modes: dict[str, str] = {}
+    specs: dict[str, str | None] = {}
+    for entry in entries:
+        cname = canonicalize_name(entry["name"])
+        metas.append(
+            PackageMetadata(
+                name=cname,
+                raw_name=cname,
+                version=str(entry["version"]),
+                tag_key=str(entry["tag_key"]),
+                wheel_tags=tuple(entry.get("wheel_tags") or (str(entry["tag_key"]),)),
+                wheel_filename=str(entry.get("wheel_filename") or ""),
+                wheel_sha256=str(entry.get("wheel_sha256") or ""),
+                requires_python=entry.get("requires_python"),
+                requires_dist=tuple(entry.get("requires_dist", [])),
+                source="store",
+            )
+        )
+        modes[cname] = str(entry.get("storage_mode", "shared"))
+        if entry.get("direct"):
+            specs[cname] = entry.get("requested_spec")
+
+    root_reqs = [(specs.get(p.name) or p.name) for p in metas if p.name in specs]
+    graph = DependencyGraph.from_resolved(
+        project_name=project_name,
+        root_requirements=root_reqs,
+        packages=metas,
+        target_env=env_target,
+        storage_modes=modes,
     )
+    payload = build_lockfile_v2(
+        project_name=project_name,
+        target_env=env_target,
+        packages=metas,
+        graph=graph,
+        manifest=manifest,
+        storage_modes=modes,
+        direct_specs=specs,
+    )
+    write_lockfile_durable(project_dir, payload)
 
 
-def read_lockfile(project_dir: Path) -> dict:
-    lock_path = project_dir / LOCKFILE_FILENAME
-    if not lock_path.is_file():
-        raise ProjectNotFoundError(f"Lockfile not found: {lock_path}")
-    return json.loads(lock_path.read_text(encoding="utf-8"))
+def read_lockfile(project_dir: Path, *, expected_project: str | None = None) -> dict:
+    """Read and validate pyshare.lock (supports legacy v1 and deterministic v2)."""
+    return load_and_validate_lockfile(
+        project_dir, expected_project=expected_project
+    ).payload
 
 
 def find_project_root(start_dir: Path | None = None) -> Path | None:
@@ -332,6 +379,7 @@ class ProjectManager:
                     extra_index_urls=all_extra_indexes,
                     allow_sdist=allow_sdist,
                     resolver=resolver,
+                    store=self.store,
                 )
 
                 # Phase 1: Ensure every resolved package is verified in the central store BEFORE mutating the env
@@ -385,46 +433,28 @@ class ProjectManager:
         manifest: dict,
         local_packages: set[str] | None = None,
     ) -> InstallResult:
-        lock = read_lockfile(project_dir)
-        locked_pkgs = lock.get("packages", [])
+        validation = load_and_validate_lockfile(project_dir)
+        verified_items = verify_lockfile_artifacts(validation, self.store, env_info)
         store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
         effective_local = set(local_packages or set())
 
-        for entry in locked_pkgs:
+        for entry, store_rec in verified_items:
             name = canonicalize_name(entry["name"])
             if entry.get("storage_mode") == "local":
                 effective_local.add(name)
-            version = entry["version"]
-            tag_key = entry["tag_key"]
-            expected_sha = entry.get("wheel_sha256")
-            store_rec = self.db.get_store_package(name, version, tag_key)
-            if store_rec is None or not Path(store_rec.store_path).is_dir():
-                raise StoreError(
-                    f"Locked package {name}=={version} ({tag_key}) is missing from central store. "
-                    "Run `pyshare install` without `--locked` to re-fetch."
-                )
-            if expected_sha and store_rec.wheel_sha256 != expected_sha:
-                raise StoreError(
-                    f"Checksum mismatch for locked package {name}=={version}: "
-                    f"store has {store_rec.wheel_sha256[:12]}, lockfile expects {expected_sha[:12]}"
-                )
-            self.store.verify_entry(store_rec, verify_hashes=True, verify_permissions=True)
-            if is_tag_set_compatible(store_rec.wheel_tags, env_info.supported_tags) is None:
-                raise CompatibilityError(
-                    f"Locked package {name}=={version} ({tag_key}) is incompatible with "
-                    f"Python {env_info.python_version}"
-                )
             rpkg = ResolvedPackage(
                 name=name,
-                version=version,
-                tag_key=tag_key,
+                version=str(entry["version"]),
+                tag_key=str(entry["tag_key"]),
                 wheel_filename=entry.get("wheel_filename"),
                 download_url="",
-                sha256=expected_sha,
+                sha256=entry.get("wheel_sha256"),
                 requires_dist=entry.get("requires_dist", []),
                 is_wheel=True,
                 is_direct=bool(entry.get("direct", False)),
                 requested_spec=entry.get("requested_spec"),
+                requires_python=entry.get("requires_python"),
+                extras=tuple(entry.get("extras", [])),
             )
             store_items.append((rpkg, store_rec, "reused"))
 
@@ -458,7 +488,7 @@ class ProjectManager:
             else None
         )
         previous_lockfile = (
-            read_lockfile(project_dir)
+            json.loads((project_dir / LOCKFILE_FILENAME).read_text(encoding="utf-8"))
             if (project_dir / LOCKFILE_FILENAME).is_file()
             else None
         )
@@ -470,29 +500,45 @@ class ProjectManager:
         }
         if local_set:
             desired_manifest["local_packages"] = sorted(local_set)
-        desired_lock_entries = [
-            {
-                "name": sp.name,
-                "version": sp.version,
-                "tag_key": sp.tag_key,
-                "wheel_filename": sp.wheel_filename,
-                "wheel_sha256": sp.wheel_sha256,
-                "direct": rpkg.is_direct,
-                "requested_spec": rpkg.requested_spec,
-                "storage_mode": "local" if sp.name in local_set else "shared",
-                "requires_dist": rpkg.requires_dist,
-            }
-            for rpkg, sp, _act in store_items
+
+        idx = MetadataIndex()
+        target_env = TargetEnvironment.from_env_info(env_info)
+        lock_metas: list[PackageMetadata] = []
+        storage_modes: dict[str, str] = {}
+        direct_specs: dict[str, str | None] = {}
+        extras_map: dict[str, tuple[str, ...]] = {}
+        for rpkg, sp, _act in store_items:
+            meta = idx.get_store_metadata(sp)
+            lock_metas.append(meta)
+            storage_modes[sp.name] = "local" if sp.name in local_set else "shared"
+            if rpkg.is_direct:
+                direct_specs[sp.name] = rpkg.requested_spec
+            if rpkg.extras:
+                extras_map[sp.name] = tuple(rpkg.extras)
+
+        root_for_graph = list(new_dependencies) or [
+            (direct_specs.get(m.name) or m.name)
+            for m in lock_metas
+            if m.name in direct_specs
         ]
-        desired_lockfile = {
-            "schema_version": 1,
-            "project": project.name,
-            "python_version": env_info.python_version,
-            "generated_at": utc_now_iso(),
-            "packages": sorted(
-                desired_lock_entries, key=lambda e: (e["name"], e["version"])
-            ),
-        }
+        dep_graph = DependencyGraph.from_resolved(
+            project_name=project.name,
+            root_requirements=root_for_graph,
+            packages=lock_metas,
+            target_env=target_env,
+            active_extras_map=extras_map or None,
+            storage_modes=storage_modes,
+        )
+        desired_lockfile = build_lockfile_v2(
+            project_name=project.name,
+            target_env=target_env,
+            packages=lock_metas,
+            graph=dep_graph,
+            manifest=desired_manifest,
+            storage_modes=storage_modes,
+            direct_specs=direct_specs,
+            active_extras=extras_map,
+        )
 
         tx = self.journal.begin(
             "project_install",
@@ -716,6 +762,7 @@ class ProjectManager:
                     no_index=no_index,
                     index_url=index_url,
                     resolver=resolver,
+                    store=self.store,
                 )
                 store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
                 for rpkg in resolved_pkgs:
@@ -885,3 +932,179 @@ class ProjectManager:
                     if canonicalize_name(pp.store_package.name) == target_canon:
                         return pp
                 raise StoreError("Unexpected missing package after local switch.")
+
+    # --- P2 Read-Only Resolution, Conflict Inspection, Graph, and Lock Operations ---
+
+    def plan_resolution(
+        self,
+        project: ProjectRecord,
+        *,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        index_url: str | None = None,
+        extra_index_urls: list[str] | None = None,
+        resolver: str = "auto",
+        allow_prereleases: bool = False,
+    ) -> ResolutionPlan:
+        """Resolve a project's declared requirements read-only without mutating its environment."""
+        project_dir = Path(project.project_dir)
+        manifest = read_manifest(project_dir)
+        env_info = inspect_python_env(Path(project.env_path))
+        deps = list(manifest.get("dependencies", []))
+        return resolve_plan(
+            project_name=project.name,
+            requirements=deps,
+            env_info=env_info,
+            config=self.config,
+            store=self.store,
+            find_links=find_links,
+            no_index=no_index,
+            index_url=index_url,
+            extra_index_urls=extra_index_urls,
+            resolver=resolver,
+            allow_prereleases=allow_prereleases,
+        )
+
+    def inspect_conflicts(
+        self,
+        project: ProjectRecord,
+        *,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        index_url: str | None = None,
+        extra_index_urls: list[str] | None = None,
+        resolver: str = "auto",
+        allow_prereleases: bool = False,
+    ) -> list[ConflictDetail]:
+        """Inspect dependency conflicts read-only and return structured chain explanations."""
+        try:
+            self.plan_resolution(
+                project,
+                find_links=find_links,
+                no_index=no_index,
+                index_url=index_url,
+                extra_index_urls=extra_index_urls,
+                resolver=resolver,
+                allow_prereleases=allow_prereleases,
+            )
+            return []
+        except ResolutionConflictError as exc:
+            return exc.conflicts
+
+    def build_project_graph(
+        self,
+        project: ProjectRecord,
+        *,
+        from_resolved: bool = False,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        resolver: str = "auto",
+    ) -> DependencyGraph:
+        """Return a validated DependencyGraph from installed packages or read-only resolution."""
+        if from_resolved:
+            return self.plan_resolution(
+                project,
+                find_links=find_links,
+                no_index=no_index,
+                resolver=resolver,
+            ).graph
+
+        env_info = inspect_python_env(Path(project.env_path))
+        target_env = TargetEnvironment.from_env_info(env_info)
+        project_dir = Path(project.project_dir)
+        manifest = (
+            read_manifest(project_dir)
+            if (project_dir / MANIFEST_FILENAME).is_file()
+            else {"dependencies": []}
+        )
+        links = self.db.get_project_packages(project.id)
+        idx = MetadataIndex()
+        metas = [idx.get_store_metadata(pp.store_package) for pp in links]
+        modes = {pp.store_package.name: pp.storage_mode for pp in links}
+        direct_reqs = list(manifest.get("dependencies", []))
+        if not direct_reqs:
+            direct_reqs = [
+                pp.requested_spec or pp.store_package.name
+                for pp in links
+                if pp.is_direct
+            ]
+        return DependencyGraph.from_resolved(
+            project_name=project.name,
+            root_requirements=direct_reqs,
+            packages=metas,
+            target_env=target_env,
+            storage_modes=modes,
+        )
+
+    def explain_package_why(
+        self,
+        project: ProjectRecord,
+        package_name: str,
+        *,
+        from_resolved: bool = False,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        resolver: str = "auto",
+    ) -> list[list[str]]:
+        """Explain every dependency chain requiring package_name in project."""
+        graph = self.build_project_graph(
+            project,
+            from_resolved=from_resolved,
+            find_links=find_links,
+            no_index=no_index,
+            resolver=resolver,
+        )
+        return graph.explain_why(package_name)
+
+    def generate_or_check_lockfile(
+        self,
+        project: ProjectRecord,
+        *,
+        check_only: bool = False,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        index_url: str | None = None,
+        extra_index_urls: list[str] | None = None,
+        resolver: str = "auto",
+        allow_prereleases: bool = False,
+    ) -> tuple[bool, list[str], dict]:
+        """Generate deterministic pyshare.lock v2 or verify an existing lockfile without touching env/store."""
+        project_dir = Path(project.project_dir)
+        manifest = read_manifest(project_dir)
+        plan = self.plan_resolution(
+            project,
+            find_links=find_links,
+            no_index=no_index,
+            index_url=index_url,
+            extra_index_urls=extra_index_urls,
+            resolver=resolver,
+            allow_prereleases=allow_prereleases,
+        )
+        links = self.db.get_project_packages(project.id)
+        modes = {pp.store_package.name: pp.storage_mode for pp in links}
+        for p in manifest.get("local_packages", []):
+            modes[canonicalize_name(p)] = "local"
+
+        v2_payload = build_lockfile_v2(
+            project_name=project.name,
+            target_env=plan.target_env,
+            packages=plan.packages,
+            graph=plan.graph,
+            manifest=manifest,
+            storage_modes=modes,
+            active_extras=plan.active_extras,
+        )
+
+        if check_only:
+            try:
+                validation = load_and_validate_lockfile(
+                    project_dir, expected_project=project.name
+                )
+            except Exception as exc:
+                return False, [str(exc)], v2_payload
+            diffs = check_lockfile_sync(validation, v2_payload)
+            return len(diffs) == 0, diffs, v2_payload
+
+        with self.locks.project_lock(project.name, exclusive=True, operation="lock"):
+            write_lockfile_durable(project_dir, v2_payload)
+        return True, [], v2_payload
