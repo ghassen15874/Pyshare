@@ -17,6 +17,7 @@ from pyshare.db import RegistryDB
 from pyshare.exceptions import PyShareError
 from pyshare.gc import run_gc
 from pyshare.integrity import check_integrity
+from pyshare.journal import recover_pending_transactions
 from pyshare.project import ProjectManager
 from pyshare.stats import compute_storage_stats, format_bytes
 
@@ -86,6 +87,7 @@ def _cmd_install(args: argparse.Namespace, config: PyShareConfig) -> int:
         extra_index_urls=args.extra_index_url,
         allow_sdist=args.allow_sdist,
         resolver=args.resolver,
+        local_packages=args.local,
     )
 
     print(
@@ -213,6 +215,7 @@ def _cmd_projects(args: argparse.Namespace, config: PyShareConfig) -> int:
 def _cmd_store(args: argparse.Namespace, config: PyShareConfig) -> int:
     db = RegistryDB(config)
     store_pkgs = db.list_store_packages()
+    dependents_map = db.get_all_store_dependents()
 
     if args.json:
         payload = [
@@ -222,7 +225,7 @@ def _cmd_store(args: argparse.Namespace, config: PyShareConfig) -> int:
                 "tag": sp.tag_key,
                 "size_bytes": sp.total_bytes,
                 "file_count": sp.file_count,
-                "dependents": db.get_store_dependents(sp.id),
+                "dependents": dependents_map.get(sp.id, []),
                 "store_path": sp.store_path,
             }
             for sp in store_pkgs
@@ -237,7 +240,7 @@ def _cmd_store(args: argparse.Namespace, config: PyShareConfig) -> int:
     print(f"Central store ({config.store_dir}):")
     rows = []
     for sp in store_pkgs:
-        deps = db.get_store_dependents(sp.id)
+        deps = dependents_map.get(sp.id, [])
         rows.append(
             [
                 sp.name,
@@ -385,6 +388,7 @@ def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
                 }
                 for p in report.removed_packages
             ],
+            "orphaned_dirs": list(report.orphaned_dirs),
             "reclaimed_store_bytes": report.reclaimed_store_bytes,
             "reclaimed_cache_bytes": report.reclaimed_cache_bytes,
             "total_reclaimed_bytes": report.total_reclaimed_bytes,
@@ -393,7 +397,11 @@ def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
         return 0
 
     prefix = "[dry-run] Would remove" if report.dry_run else "Removed"
-    if not report.removed_packages and report.reclaimed_cache_bytes == 0:
+    if (
+        not report.removed_packages
+        and not report.orphaned_dirs
+        and report.reclaimed_cache_bytes == 0
+    ):
         print("Nothing to clean: all store packages are currently in use.")
         return 0
 
@@ -404,6 +412,10 @@ def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
                 f"  - {pkg.name}=={pkg.version} ({pkg.tag_key}) "
                 f"[{format_bytes(pkg.total_bytes)}]"
             )
+    if report.orphaned_dirs:
+        print(f"{prefix} {len(report.orphaned_dirs)} orphaned store directory(ies):")
+        for od in report.orphaned_dirs:
+            print(f"  - {od}")
     if report.reclaimed_cache_bytes > 0:
         print(
             f"{prefix} {report.removed_cache_files} cache item(s) "
@@ -411,6 +423,45 @@ def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
         )
     print(f"Total reclaimed: {format_bytes(report.total_reclaimed_bytes)}")
     return 0
+
+
+def _cmd_recover(args: argparse.Namespace, config: PyShareConfig) -> int:
+    db = RegistryDB(config)
+    report = recover_pending_transactions(config, db, force=args.force)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": report.ok,
+                    "stale_locks_cleared": report.stale_locks_cleared,
+                    "actions": [
+                        {
+                            "tx_id": a.tx_id,
+                            "kind": a.kind,
+                            "outcome": a.outcome,
+                            "detail": a.detail,
+                        }
+                        for a in report.actions
+                    ],
+                    "errors": report.errors,
+                },
+                indent=2,
+            )
+        )
+        return 0 if report.ok else 1
+
+    if not report.actions and not report.stale_locks_cleared and not report.errors:
+        print("No interrupted transactions or stale locks found.")
+        return 0
+
+    if report.stale_locks_cleared:
+        print(f"Cleared stale lock(s): {', '.join(report.stale_locks_cleared)}")
+    for act in report.actions:
+        print(f"[{act.outcome}] {act.tx_id} ({act.kind}): {act.detail}")
+    for err in report.errors:
+        print(f"Recovery error: {err}", file=sys.stderr)
+    return 0 if report.ok else 1
 
 
 def _cmd_remove(args: argparse.Namespace, config: PyShareConfig) -> int:
@@ -425,6 +476,13 @@ def _cmd_remove(args: argparse.Namespace, config: PyShareConfig) -> int:
         print(
             f"{unused_count} central store package(s) are now unused. Run `pyshare gc` to reclaim space."
         )
+    return 0
+
+
+def _cmd_relocate(args: argparse.Namespace, config: PyShareConfig) -> int:
+    mgr = ProjectManager(config)
+    updated = mgr.relocate_project(args.name, Path(args.dir))
+    print(f"Relocated project '{updated.name}' -> {updated.project_dir}")
     return 0
 
 
@@ -611,6 +669,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--extra-index-url", action="append", help="Extra package index URL")
     p_inst.add_argument("--allow-sdist", action="store_true", help="Allow building wheels from source distributions")
     p_inst.add_argument(
+        "--local",
+        action="append",
+        help="Install named package as a project-local writable copy instead of shared symlinks",
+    )
+    p_inst.add_argument(
         "--resolver",
         choices=("pip", "uv"),
         default=os.environ.get("PYSHARE_RESOLVER", "pip"),
@@ -667,11 +730,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--json", action="store_true", help="Output JSON")
     p_gc.set_defaults(func=_cmd_gc)
 
+    # recover
+    p_rec = sub.add_parser("recover", help="Recover interrupted transactions and stale locks")
+    p_rec.add_argument("--force", action="store_true", help="Force recovery even if PID check matches")
+    p_rec.add_argument("--json", action="store_true", help="Output JSON")
+    p_rec.set_defaults(func=_cmd_recover)
+
     # remove
     p_rem = sub.add_parser("remove", help="Remove a project and its isolated environment")
     p_rem.add_argument("name", help="Project name to remove")
     p_rem.add_argument("--delete-dir", action="store_true", help="Also delete the project directory")
     p_rem.set_defaults(func=_cmd_remove)
+
+    # relocate
+    p_rel = sub.add_parser("relocate", help="Update registered directory for a moved project")
+    p_rel.add_argument("name", help="Registered project name")
+    p_rel.add_argument("dir", help="New project directory containing pyshare.json")
+    p_rel.set_defaults(func=_cmd_relocate)
 
     # run
     p_run = sub.add_parser("run", help="Run a command inside a project's virtual environment")
@@ -706,13 +781,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _silence_broken_pipe() -> None:
+    """Redirect stdout fd to devnull after BrokenPipeError so interpreter teardown stays quiet."""
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, sys.stdout.fileno())
+        finally:
+            os.close(devnull_fd)
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     config = get_config(args.home)
 
     try:
-        return args.func(args, config)
+        rc = args.func(args, config)
+        sys.stdout.flush()
+        return rc
+    except BrokenPipeError:
+        _silence_broken_pipe()
+        return 0
     except PyShareError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

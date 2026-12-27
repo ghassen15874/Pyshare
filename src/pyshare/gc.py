@@ -8,6 +8,8 @@ from pathlib import Path
 
 from pyshare.config import PyShareConfig
 from pyshare.db import RegistryDB, StorePackageRecord
+from pyshare.journal import TransactionJournal, recover_pending_transactions
+from pyshare.locks import LockManager
 from pyshare.store import PackageStore
 from pyshare.wheel import make_writable_recursive
 
@@ -21,10 +23,47 @@ class GCReport:
     reclaimed_store_bytes: int
     reclaimed_cache_bytes: int
     removed_cache_files: int
+    orphaned_dirs: tuple[str, ...] = ()
 
     @property
     def total_reclaimed_bytes(self) -> int:
         return self.reclaimed_store_bytes + self.reclaimed_cache_bytes
+
+
+def _find_orphaned_store_dirs(
+    config: PyShareConfig,
+    known_paths: set[str],
+    active_paths: set[str],
+) -> list[Path]:
+    """Find leaf store directories (<pkg>/<ver>/<tag>) not registered in SQLite or active tx."""
+    store_root = config.store_dir
+    if not store_root.is_dir():
+        return []
+
+    orphans: list[Path] = []
+    for pkg_dir in sorted(store_root.iterdir()):
+        if not pkg_dir.is_dir() or pkg_dir.is_symlink():
+            continue
+        for ver_dir in sorted(pkg_dir.iterdir()):
+            if not ver_dir.is_dir() or ver_dir.is_symlink():
+                continue
+            for tag_dir in sorted(ver_dir.iterdir()):
+                if tag_dir.is_symlink():
+                    continue
+                resolved = str(tag_dir.resolve())
+                if resolved not in known_paths and resolved not in active_paths:
+                    orphans.append(tag_dir)
+    return orphans
+
+
+def _dir_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(
+        f.stat().st_size
+        for f in path.rglob("*")
+        if f.is_file() and not f.is_symlink()
+    )
 
 
 def run_gc(
@@ -34,54 +73,92 @@ def run_gc(
     dry_run: bool = False,
     include_cache: bool = False,
 ) -> GCReport:
-    """Safely remove unreferenced store entries (and optionally cached wheels)."""
-    store = PackageStore(config, db)
-    unused = db.list_unused_store_packages()
-
-    removed_packages: list[StorePackageRecord] = []
-    reclaimed_store_bytes = 0
-
-    for pkg in unused:
-        # Double-check zero references right before removal
-        dependents = db.get_store_dependents(pkg.id)
-        if dependents:
-            continue
-        reclaimed_store_bytes += pkg.total_bytes
+    """Safely remove unreferenced store entries, orphaned store dirs, and cache."""
+    locks = LockManager(config)
+    with locks.gc_exclusive(operation="gc"):
         if not dry_run:
-            store.remove_unused_entry(pkg)
-        removed_packages.append(pkg)
+            recover_pending_transactions(config, db, acquire_lock=False)
 
-    reclaimed_cache_bytes = 0
-    removed_cache_files = 0
+        store = PackageStore(config, db)
+        journal = TransactionJournal(config)
+        active_pkg_ids = journal.active_store_package_ids()
+        active_paths = journal.active_store_paths()
 
-    # Always clean stale temp staging dirs when not dry_run
-    if config.tmp_dir.exists():
-        for entry in list(config.tmp_dir.iterdir()):
-            if entry.is_dir():
-                size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
-                reclaimed_cache_bytes += size
-                removed_cache_files += 1
-                if not dry_run:
-                    make_writable_recursive(entry)
-                    shutil.rmtree(entry, ignore_errors=True)
-            elif entry.is_file():
-                reclaimed_cache_bytes += entry.stat().st_size
-                removed_cache_files += 1
-                if not dry_run:
-                    entry.unlink()
+        unused = db.list_unused_store_packages()
+        removed_packages: list[StorePackageRecord] = []
+        reclaimed_store_bytes = 0
 
-    if include_cache and config.wheel_cache_dir.exists():
-        for whl in list(config.wheel_cache_dir.iterdir()):
-            if whl.is_file():
-                reclaimed_cache_bytes += whl.stat().st_size
-                removed_cache_files += 1
-                if not dry_run:
-                    whl.unlink()
+        for pkg in unused:
+            if pkg.id in active_pkg_ids:
+                continue
+            if str(Path(pkg.store_path).resolve()) in active_paths:
+                continue
+            dependents = db.get_store_dependents(pkg.id)
+            if dependents:
+                continue
+            reclaimed_store_bytes += pkg.total_bytes
+            if not dry_run:
+                store.remove_unused_entry(pkg)
+            removed_packages.append(pkg)
 
-    return GCReport(
-        dry_run=dry_run,
-        removed_packages=removed_packages,
-        reclaimed_store_bytes=reclaimed_store_bytes,
-        reclaimed_cache_bytes=reclaimed_cache_bytes,
-        removed_cache_files=removed_cache_files,
-    )
+        known_paths = {
+            str(Path(sp.store_path).resolve()) for sp in db.list_store_packages()
+        }
+        orphans = _find_orphaned_store_dirs(config, known_paths, active_paths)
+        orphaned_strs: list[str] = []
+        for orphan_dir in orphans:
+            store._assert_inside_store(orphan_dir)
+            reclaimed_store_bytes += _dir_bytes(orphan_dir)
+            orphaned_strs.append(str(orphan_dir))
+            if not dry_run:
+                make_writable_recursive(orphan_dir)
+                shutil.rmtree(orphan_dir, ignore_errors=True)
+                store._prune_empty_parents(orphan_dir.parent)
+
+        reclaimed_cache_bytes = 0
+        removed_cache_files = 0
+
+        if config.tmp_dir.exists():
+            live_tmp_paths = set()
+            for entry in journal.list_entries():
+                data = entry.get("data", {})
+                for k in ("stage_dir", "download_dir", "trash_path"):
+                    val = data.get(k)
+                    if isinstance(val, str) and val:
+                        live_tmp_paths.add(str(Path(val).resolve()))
+
+            for entry in list(config.tmp_dir.iterdir()):
+                if str(entry.resolve()) in live_tmp_paths:
+                    continue
+                if entry.is_dir():
+                    size = _dir_bytes(entry)
+                    reclaimed_cache_bytes += size
+                    removed_cache_files += 1
+                    if not dry_run:
+                        make_writable_recursive(entry)
+                        shutil.rmtree(entry, ignore_errors=True)
+                elif entry.is_file():
+                    reclaimed_cache_bytes += entry.stat().st_size
+                    removed_cache_files += 1
+                    if not dry_run:
+                        entry.unlink()
+
+        if include_cache and config.wheel_cache_dir.exists():
+            for whl in list(config.wheel_cache_dir.iterdir()):
+                if whl.is_file():
+                    reclaimed_cache_bytes += whl.stat().st_size
+                    removed_cache_files += 1
+                    if not dry_run:
+                        whl.unlink()
+
+        if not dry_run:
+            db.checkpoint()
+
+        return GCReport(
+            dry_run=dry_run,
+            removed_packages=removed_packages,
+            reclaimed_store_bytes=reclaimed_store_bytes,
+            reclaimed_cache_bytes=reclaimed_cache_bytes,
+            removed_cache_files=removed_cache_files,
+            orphaned_dirs=tuple(orphaned_strs),
+        )

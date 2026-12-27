@@ -23,7 +23,18 @@ from pyshare.exceptions import (
     ProjectNotFoundError,
     StoreError,
 )
-from pyshare.linker import link_package_to_env, unlink_paths_from_env
+from pyshare.journal import (
+    TransactionJournal,
+    atomic_write_json_durable,
+    recover_pending_transactions,
+)
+from pyshare.linker import (
+    convert_linked_package_to_local,
+    copy_package_to_env_writable,
+    link_package_to_env,
+    unlink_paths_from_env,
+)
+from pyshare.locks import LockManager
 from pyshare.resolver import (
     ResolvedPackage,
     acquire_wheel,
@@ -62,19 +73,7 @@ class InstallResult:
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    atomic_write_json_durable(path, payload, mode=0o644)
 
 
 def validate_project_name(name: str) -> str:
@@ -95,17 +94,21 @@ def read_manifest(project_dir: Path) -> dict:
 
 
 def write_manifest(
-    project_dir: Path, name: str, python_version: str, dependencies: list[str]
+    project_dir: Path,
+    name: str,
+    python_version: str,
+    dependencies: list[str],
+    local_packages: list[str] | None = None,
 ) -> None:
-    _atomic_write_json(
-        project_dir / MANIFEST_FILENAME,
-        {
-            "schema_version": 1,
-            "name": name,
-            "python_version": python_version,
-            "dependencies": dependencies,
-        },
-    )
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "name": name,
+        "python_version": python_version,
+        "dependencies": dependencies,
+    }
+    if local_packages:
+        payload["local_packages"] = sorted(set(local_packages))
+    _atomic_write_json(project_dir / MANIFEST_FILENAME, payload)
 
 
 def write_lockfile(
@@ -151,6 +154,8 @@ class ProjectManager:
         self.config = config
         self.db = RegistryDB(config)
         self.store = PackageStore(config, self.db)
+        self.locks = LockManager(config)
+        self.journal = TransactionJournal(config)
 
     def resolve_project(
         self, project_name: str | None = None, cwd: Path | None = None
@@ -185,57 +190,66 @@ class ProjectManager:
         """Create a new isolated project, venv, manifest, lockfile, and registry entry."""
         validate_project_name(name)
         self.config.ensure_dirs()
+        recover_pending_transactions(self.config, self.db)
 
-        # Check registry before touching filesystem
-        try:
-            self.db.get_project(name)
-        except ProjectNotFoundError:
-            pass
-        else:
-            raise ProjectExistsError(f"Project '{name}' already exists.")
+        with self.locks.project_lock(name, exclusive=True, operation="create_project"):
+            # Check registry before touching filesystem
+            try:
+                self.db.get_project(name)
+            except ProjectNotFoundError:
+                pass
+            else:
+                raise ProjectExistsError(f"Project '{name}' already exists.")
 
-        target_dir = (
-            project_dir.resolve()
-            if project_dir is not None
-            else (Path.cwd() / name).resolve()
-        )
-        created_dir = False
-        if target_dir.exists():
-            if not init_existing and (target_dir / MANIFEST_FILENAME).exists():
-                raise ProjectExistsError(
-                    f"Directory already contains {MANIFEST_FILENAME}: {target_dir}"
-                )
-            if not init_existing and any(target_dir.iterdir()):
-                raise ProjectExistsError(
-                    f"Directory '{target_dir}' already exists and is not empty. "
-                    "Use `pyshare init` inside the directory or choose a different name."
-                )
-        else:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            created_dir = True
-
-        env_path = self.config.environments_dir / name
-        env_created = False
-        try:
-            env_info = create_venv(env_path, base_python=python)
-            env_created = True
-            record = self.db.create_project(
-                name=name,
-                project_dir=target_dir,
-                env_path=env_path,
-                python_version=env_info.python_version,
-                python_executable=str(env_info.python_executable),
-                abi_tags=env_info.supported_tags[:25],
+            target_dir = (
+                project_dir.resolve()
+                if project_dir is not None
+                else (Path.cwd() / name).resolve()
             )
-            write_manifest(target_dir, name, env_info.python_version, [])
-            write_lockfile(target_dir, name, env_info.python_version, [])
-            return record
-        except Exception:
-            if env_created:
-                remove_venv(env_path)
-            if created_dir and target_dir.exists():
-                shutil.rmtree(target_dir, ignore_errors=True)
-            raise
+            created_dir = False
+            if target_dir.exists():
+                if not init_existing and (target_dir / MANIFEST_FILENAME).exists():
+                    raise ProjectExistsError(
+                        f"Directory already contains {MANIFEST_FILENAME}: {target_dir}"
+                    )
+                if not init_existing and any(target_dir.iterdir()):
+                    raise ProjectExistsError(
+                        f"Directory '{target_dir}' already exists and is not empty. "
+                        "Use `pyshare init` inside the directory or choose a different name."
+                    )
+            else:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                created_dir = True
+
+            env_path = self.config.environments_dir / name
+            env_created = False
+            registered = False
+            try:
+                env_info = create_venv(env_path, base_python=python)
+                env_created = True
+                record = self.db.create_project(
+                    name=name,
+                    project_dir=target_dir,
+                    env_path=env_path,
+                    python_version=env_info.python_version,
+                    python_executable=str(env_info.python_executable),
+                    abi_tags=env_info.supported_tags[:25],
+                )
+                registered = True
+                write_manifest(target_dir, name, env_info.python_version, [])
+                write_lockfile(target_dir, name, env_info.python_version, [])
+                return record
+            except Exception:
+                if registered:
+                    try:
+                        self.db.delete_project(name)
+                    except Exception:
+                        pass
+                if env_created:
+                    remove_venv(env_path)
+                if created_dir and target_dir.exists():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                raise
 
     def install(
         self,
@@ -250,100 +264,118 @@ class ProjectManager:
         extra_index_urls: list[str] | None = None,
         allow_sdist: bool = False,
         resolver: str = "pip",
+        local_packages: list[str] | None = None,
     ) -> InstallResult:
         """Resolve, store centrally, and symlink dependencies into a project."""
-        project_dir = Path(project.project_dir)
-        env_info = inspect_python_env(Path(project.env_path))
-        manifest = read_manifest(project_dir) if (project_dir / MANIFEST_FILENAME).is_file() else {
-            "name": project.name,
-            "python_version": project.python_version,
-            "dependencies": [],
-        }
+        recover_pending_transactions(self.config, self.db)
 
-        if locked:
-            return self._install_from_lockfile(project, project_dir, env_info, manifest)
-
-        incoming_specs = list(specs or [])
-        all_find_links = list(find_links or [])
-        all_extra_indexes = list(extra_index_urls or [])
-        effective_no_index = no_index
-        effective_index_url = index_url
-
-        for req_file in requirements_files or []:
-            parsed_rf = parse_requirements_file(req_file)
-            incoming_specs.extend(parsed_rf.requirements)
-            all_find_links.extend(parsed_rf.find_links)
-            effective_no_index = effective_no_index or parsed_rf.no_index
-            if parsed_rf.index_url and not effective_index_url:
-                effective_index_url = parsed_rf.index_url
-            all_extra_indexes.extend(parsed_rf.extra_index_urls)
-
-        existing_deps: list[str] = list(manifest.get("dependencies", []))
-        if incoming_specs:
-            target_deps, _ = merge_requirements(existing_deps, incoming_specs)
-        else:
-            target_deps = existing_deps
-
-        if not target_deps:
-            raise DependencyResolutionError(
-                "No packages specified and manifest has no dependencies to install."
-            )
-
-        resolved_pkgs = resolve_dependencies(
-            requirements=target_deps,
-            env_info=env_info,
-            config=self.config,
-            find_links=all_find_links,
-            no_index=effective_no_index,
-            index_url=effective_index_url,
-            extra_index_urls=all_extra_indexes,
-            allow_sdist=allow_sdist,
-            resolver=resolver,
-        )
-
-        # Phase 1: Ensure every resolved package is in the central store BEFORE mutating the env
-        store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
-        for rpkg in resolved_pkgs:
-            existing_store = self.store.find_compatible(
-                rpkg.name, rpkg.version, env_info.supported_tags
-            )
-            if existing_store is not None and (
-                rpkg.tag_key is None or existing_store.tag_key == rpkg.tag_key
+        with self.locks.gc_shared(operation="install"):
+            with self.locks.project_lock(
+                project.name, exclusive=True, operation="install"
             ):
-                store_items.append((rpkg, existing_store, "reused"))
-                continue
-
-            if existing_store is not None:
-                # Compatible store entry exists (even if tag_key string differs)
-                store_items.append((rpkg, existing_store, "reused"))
-                continue
-
-            wheel_path = acquire_wheel(
-                rpkg,
-                env_info=env_info,
-                config=self.config,
-                find_links=all_find_links,
-                no_index=effective_no_index,
-                index_url=effective_index_url,
-                extra_index_urls=all_extra_indexes,
-                allow_sdist=allow_sdist,
-            )
-            stored_rec = self.store.ingest_wheel(wheel_path)
-            if is_tag_set_compatible(stored_rec.wheel_tags, env_info.supported_tags) is None:
-                raise CompatibilityError(
-                    f"Wheel {stored_rec.wheel_filename} is not compatible with "
-                    f"project '{project.name}' Python {env_info.python_version}"
+                project = self.db.get_project(project.name)
+                project_dir = Path(project.project_dir)
+                env_info = inspect_python_env(Path(project.env_path))
+                manifest = (
+                    read_manifest(project_dir)
+                    if (project_dir / MANIFEST_FILENAME).is_file()
+                    else {
+                        "name": project.name,
+                        "python_version": project.python_version,
+                        "dependencies": [],
+                    }
                 )
-            store_items.append((rpkg, stored_rec, "stored"))
 
-        # Phase 2: Apply links atomically with rollback on error
-        return self._apply_project_packages(
-            project=project,
-            project_dir=project_dir,
-            env_info=env_info,
-            new_dependencies=target_deps,
-            store_items=store_items,
-        )
+                effective_local = {
+                    canonicalize_name(p)
+                    for p in list(manifest.get("local_packages", [])) + list(local_packages or [])
+                }
+
+                if locked:
+                    return self._install_from_lockfile(
+                        project, project_dir, env_info, manifest, effective_local
+                    )
+
+                incoming_specs = list(specs or [])
+                all_find_links = list(find_links or [])
+                all_extra_indexes = list(extra_index_urls or [])
+                effective_no_index = no_index
+                effective_index_url = index_url
+
+                for req_file in requirements_files or []:
+                    parsed_rf = parse_requirements_file(req_file)
+                    incoming_specs.extend(parsed_rf.requirements)
+                    all_find_links.extend(parsed_rf.find_links)
+                    effective_no_index = effective_no_index or parsed_rf.no_index
+                    if parsed_rf.index_url and not effective_index_url:
+                        effective_index_url = parsed_rf.index_url
+                    all_extra_indexes.extend(parsed_rf.extra_index_urls)
+
+                existing_deps: list[str] = list(manifest.get("dependencies", []))
+                if incoming_specs:
+                    target_deps, _ = merge_requirements(existing_deps, incoming_specs)
+                else:
+                    target_deps = existing_deps
+
+                if not target_deps:
+                    raise DependencyResolutionError(
+                        "No packages specified and manifest has no dependencies to install."
+                    )
+
+                resolved_pkgs = resolve_dependencies(
+                    requirements=target_deps,
+                    env_info=env_info,
+                    config=self.config,
+                    find_links=all_find_links,
+                    no_index=effective_no_index,
+                    index_url=effective_index_url,
+                    extra_index_urls=all_extra_indexes,
+                    allow_sdist=allow_sdist,
+                    resolver=resolver,
+                )
+
+                # Phase 1: Ensure every resolved package is verified in the central store BEFORE mutating the env
+                store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
+                for rpkg in resolved_pkgs:
+                    existing_store = self.store.find_compatible(
+                        rpkg.name, rpkg.version, env_info.supported_tags, verify=True
+                    )
+                    if existing_store is not None:
+                        store_items.append((rpkg, existing_store, "reused"))
+                        continue
+
+                    wheel_path = acquire_wheel(
+                        rpkg,
+                        env_info=env_info,
+                        config=self.config,
+                        find_links=all_find_links,
+                        no_index=effective_no_index,
+                        index_url=effective_index_url,
+                        extra_index_urls=all_extra_indexes,
+                        allow_sdist=allow_sdist,
+                    )
+                    stored_rec = self.store.ingest_wheel(wheel_path)
+                    if (
+                        is_tag_set_compatible(
+                            stored_rec.wheel_tags, env_info.supported_tags
+                        )
+                        is None
+                    ):
+                        raise CompatibilityError(
+                            f"Wheel {stored_rec.wheel_filename} is not compatible with "
+                            f"project '{project.name}' Python {env_info.python_version}"
+                        )
+                    store_items.append((rpkg, stored_rec, "stored"))
+
+                # Phase 2: Apply links atomically with journal + rollback on error
+                return self._apply_project_packages(
+                    project=project,
+                    project_dir=project_dir,
+                    env_info=env_info,
+                    new_dependencies=target_deps,
+                    store_items=store_items,
+                    local_packages=effective_local,
+                )
 
     def _install_from_lockfile(
         self,
@@ -351,13 +383,17 @@ class ProjectManager:
         project_dir: Path,
         env_info: EnvInfo,
         manifest: dict,
+        local_packages: set[str] | None = None,
     ) -> InstallResult:
         lock = read_lockfile(project_dir)
         locked_pkgs = lock.get("packages", [])
         store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
+        effective_local = set(local_packages or set())
 
         for entry in locked_pkgs:
             name = canonicalize_name(entry["name"])
+            if entry.get("storage_mode") == "local":
+                effective_local.add(name)
             version = entry["version"]
             tag_key = entry["tag_key"]
             expected_sha = entry.get("wheel_sha256")
@@ -372,6 +408,7 @@ class ProjectManager:
                     f"Checksum mismatch for locked package {name}=={version}: "
                     f"store has {store_rec.wheel_sha256[:12]}, lockfile expects {expected_sha[:12]}"
                 )
+            self.store.verify_entry(store_rec, verify_hashes=True, verify_permissions=True)
             if is_tag_set_compatible(store_rec.wheel_tags, env_info.supported_tags) is None:
                 raise CompatibilityError(
                     f"Locked package {name}=={version} ({tag_key}) is incompatible with "
@@ -397,6 +434,7 @@ class ProjectManager:
             env_info=env_info,
             new_dependencies=list(manifest.get("dependencies", [])),
             store_items=store_items,
+            local_packages=effective_local,
         )
 
     def _apply_project_packages(
@@ -407,32 +445,132 @@ class ProjectManager:
         env_info: EnvInfo,
         new_dependencies: list[str],
         store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]],
+        local_packages: set[str] | None = None,
     ) -> InstallResult:
         old_records = self.db.get_project_packages(project.id)
         old_by_store_id = {rec.store_package_id: rec for rec in old_records}
         desired_store_ids = {sp.id for _rp, sp, _act in store_items}
+        local_set = {canonicalize_name(p) for p in (local_packages or set())}
 
-        to_unlink = [rec for rec in old_records if rec.store_package_id not in desired_store_ids]
+        previous_manifest = (
+            read_manifest(project_dir)
+            if (project_dir / MANIFEST_FILENAME).is_file()
+            else None
+        )
+        previous_lockfile = (
+            read_lockfile(project_dir)
+            if (project_dir / LOCKFILE_FILENAME).is_file()
+            else None
+        )
+        desired_manifest: dict[str, object] = {
+            "schema_version": 1,
+            "name": project.name,
+            "python_version": env_info.python_version,
+            "dependencies": new_dependencies,
+        }
+        if local_set:
+            desired_manifest["local_packages"] = sorted(local_set)
+        desired_lock_entries = [
+            {
+                "name": sp.name,
+                "version": sp.version,
+                "tag_key": sp.tag_key,
+                "wheel_filename": sp.wheel_filename,
+                "wheel_sha256": sp.wheel_sha256,
+                "direct": rpkg.is_direct,
+                "requested_spec": rpkg.requested_spec,
+                "storage_mode": "local" if sp.name in local_set else "shared",
+                "requires_dist": rpkg.requires_dist,
+            }
+            for rpkg, sp, _act in store_items
+        ]
+        desired_lockfile = {
+            "schema_version": 1,
+            "project": project.name,
+            "python_version": env_info.python_version,
+            "generated_at": utc_now_iso(),
+            "packages": sorted(
+                desired_lock_entries, key=lambda e: (e["name"], e["version"])
+            ),
+        }
+
+        tx = self.journal.begin(
+            "project_install",
+            "linking_env",
+            {
+                "project_id": project.id,
+                "project_name": project.name,
+                "project_dir": str(project_dir),
+                "env_path": str(env_info.env_path),
+                "previous_links": [
+                    {
+                        "store_package_id": r.store_package_id,
+                        "store_path": r.store_package.store_path,
+                        "is_direct": r.is_direct,
+                        "requested_spec": r.requested_spec,
+                        "storage_mode": r.storage_mode,
+                        "linked_paths": r.linked_paths,
+                    }
+                    for r in old_records
+                ],
+                "desired_links": [
+                    {
+                        "store_package_id": sp.id,
+                        "store_path": sp.store_path,
+                        "is_direct": rpkg.is_direct,
+                        "requested_spec": rpkg.requested_spec,
+                        "storage_mode": "local" if sp.name in local_set else "shared",
+                        "requires_dist": rpkg.requires_dist,
+                    }
+                    for rpkg, sp, _act in store_items
+                ],
+                "previous_manifest": previous_manifest,
+                "previous_lockfile": previous_lockfile,
+                "desired_manifest": desired_manifest,
+                "desired_lockfile": desired_lockfile,
+            },
+        )
+
+        to_unlink = [
+            rec for rec in old_records if rec.store_package_id not in desired_store_ids
+        ]
+        keep_paths: set[str] = set()
+        for rec in old_records:
+            if rec.store_package_id in desired_store_ids:
+                keep_paths.update(rec.linked_paths)
+
         unlinked_records: list[ProjectPackageRecord] = []
         newly_linked: list[tuple[StorePackageRecord, list[str]]] = []
-        final_links: list[tuple[int, bool, str | None, list[str]]] = []
+        final_links: list[tuple[int, bool, str | None, list[str], str]] = []
         actions: list[InstallAction] = []
-        lock_entries: list[dict] = []
+        db_committed = False
 
         try:
             for rec in to_unlink:
-                unlink_paths_from_env(env_info, rec.linked_paths)
+                unlink_paths_from_env(
+                    env_info, rec.linked_paths, protected_paths=keep_paths
+                )
                 unlinked_records.append(rec)
 
             for rpkg, sp, store_action in store_items:
-                if sp.id in old_by_store_id:
-                    linked_paths = old_by_store_id[sp.id].linked_paths
+                target_mode = "local" if sp.name in local_set else "shared"
+                prev_rec = old_by_store_id.get(sp.id)
+                if prev_rec is not None and prev_rec.storage_mode == target_mode:
+                    linked_paths = prev_rec.linked_paths
                 else:
-                    linked_paths = link_package_to_env(sp, env_info)
+                    if prev_rec is not None:
+                        unlink_paths_from_env(
+                            env_info, prev_rec.linked_paths, protected_paths=keep_paths
+                        )
+                        unlinked_records.append(prev_rec)
+                    if target_mode == "local":
+                        linked_paths = copy_package_to_env_writable(sp, env_info)
+                    else:
+                        linked_paths = link_package_to_env(sp, env_info)
                     newly_linked.append((sp, linked_paths))
 
                 final_links.append(
-                    (sp.id, rpkg.is_direct, rpkg.requested_spec, linked_paths)
+                    (sp.id, rpkg.is_direct, rpkg.requested_spec, linked_paths, target_mode)
                 )
                 actions.append(
                     InstallAction(
@@ -444,38 +582,65 @@ class ProjectManager:
                         store_path=sp.store_path,
                     )
                 )
-                lock_entries.append(
-                    {
-                        "name": sp.name,
-                        "version": sp.version,
-                        "tag_key": sp.tag_key,
-                        "wheel_filename": sp.wheel_filename,
-                        "wheel_sha256": sp.wheel_sha256,
-                        "direct": rpkg.is_direct,
-                        "requested_spec": rpkg.requested_spec,
-                        "requires_dist": rpkg.requires_dist,
-                    }
-                )
 
+            self.journal.advance(tx, "updating_registry")
             self.db.replace_project_packages(project.id, final_links)
-            write_manifest(
-                project_dir, project.name, env_info.python_version, new_dependencies
-            )
-            write_lockfile(
-                project_dir, project.name, env_info.python_version, lock_entries
-            )
+            db_committed = True
+            self.journal.advance(tx, "committed_db")
+
+            _atomic_write_json(project_dir / MANIFEST_FILENAME, desired_manifest)
+            _atomic_write_json(project_dir / LOCKFILE_FILENAME, desired_lockfile)
+            self.journal.commit_and_remove(tx)
         except Exception:
-            # Roll back newly linked packages and restore previously unlinked ones
+            rollback_ok = True
             for _sp, paths in reversed(newly_linked):
                 try:
-                    unlink_paths_from_env(env_info, paths)
+                    unlink_paths_from_env(
+                        env_info, paths, protected_paths=keep_paths
+                    )
                 except Exception:
-                    pass
+                    rollback_ok = False
             for rec in unlinked_records:
                 try:
-                    link_package_to_env(rec.store_package, env_info)
+                    if rec.storage_mode == "local":
+                        copy_package_to_env_writable(rec.store_package, env_info)
+                    else:
+                        link_package_to_env(rec.store_package, env_info)
                 except Exception:
-                    pass
+                    rollback_ok = False
+            if db_committed:
+                try:
+                    self.db.replace_project_packages(
+                        project.id,
+                        [
+                            (
+                                r.store_package_id,
+                                r.is_direct,
+                                r.requested_spec,
+                                r.linked_paths,
+                                r.storage_mode,
+                            )
+                            for r in old_records
+                        ],
+                    )
+                except Exception:
+                    rollback_ok = False
+            if previous_manifest is not None:
+                try:
+                    _atomic_write_json(
+                        project_dir / MANIFEST_FILENAME, previous_manifest
+                    )
+                except Exception:
+                    rollback_ok = False
+            if previous_lockfile is not None:
+                try:
+                    _atomic_write_json(
+                        project_dir / LOCKFILE_FILENAME, previous_lockfile
+                    )
+                except Exception:
+                    rollback_ok = False
+            if rollback_ok:
+                self.journal.commit_and_remove(tx)
             raise
 
         reused_count = sum(1 for a in actions if a.store_action == "reused")
@@ -503,79 +668,220 @@ class ProjectManager:
         resolver: str = "pip",
     ) -> InstallResult:
         """Remove direct packages from a project and prune orphaned transitive deps."""
-        project_dir = Path(project.project_dir)
-        env_info = inspect_python_env(Path(project.env_path))
-        manifest = read_manifest(project_dir)
-        existing_deps: list[str] = list(manifest.get("dependencies", []))
-        targets = {canonicalize_name(p) for p in package_names}
+        recover_pending_transactions(self.config, self.db)
 
-        remaining_deps = [
-            spec
-            for spec in existing_deps
-            if canonicalize_name(parse_requirement_str(spec).name) not in targets
-        ]
-        if len(remaining_deps) == len(existing_deps):
-            missing = ", ".join(sorted(targets))
-            raise DependencyResolutionError(
-                f"Package(s) not listed in project '{project.name}' dependencies: {missing}"
-            )
+        with self.locks.gc_shared(operation="uninstall"):
+            with self.locks.project_lock(
+                project.name, exclusive=True, operation="uninstall"
+            ):
+                project = self.db.get_project(project.name)
+                project_dir = Path(project.project_dir)
+                env_info = inspect_python_env(Path(project.env_path))
+                manifest = read_manifest(project_dir)
+                existing_deps: list[str] = list(manifest.get("dependencies", []))
+                targets = {canonicalize_name(p) for p in package_names}
 
-        if not remaining_deps:
-            return self._apply_project_packages(
-                project=project,
-                project_dir=project_dir,
-                env_info=env_info,
-                new_dependencies=[],
-                store_items=[],
-            )
+                remaining_deps = [
+                    spec
+                    for spec in existing_deps
+                    if canonicalize_name(parse_requirement_str(spec).name) not in targets
+                ]
+                if len(remaining_deps) == len(existing_deps):
+                    missing = ", ".join(sorted(targets))
+                    raise DependencyResolutionError(
+                        f"Package(s) not listed in project '{project.name}' dependencies: {missing}"
+                    )
 
-        resolved_pkgs = resolve_dependencies(
-            requirements=remaining_deps,
-            env_info=env_info,
-            config=self.config,
-            find_links=find_links or [],
-            no_index=no_index,
-            index_url=index_url,
-            resolver=resolver,
-        )
-        store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
-        for rpkg in resolved_pkgs:
-            existing_store = self.store.find_compatible(
-                rpkg.name, rpkg.version, env_info.supported_tags
-            )
-            if existing_store is not None:
-                store_items.append((rpkg, existing_store, "reused"))
-            else:
-                wheel_path = acquire_wheel(
-                    rpkg,
+                remaining_local = [
+                    p
+                    for p in manifest.get("local_packages", [])
+                    if canonicalize_name(p) not in targets
+                ]
+
+                if not remaining_deps:
+                    return self._apply_project_packages(
+                        project=project,
+                        project_dir=project_dir,
+                        env_info=env_info,
+                        new_dependencies=[],
+                        store_items=[],
+                        local_packages=set(remaining_local),
+                    )
+
+                resolved_pkgs = resolve_dependencies(
+                    requirements=remaining_deps,
                     env_info=env_info,
                     config=self.config,
                     find_links=find_links or [],
                     no_index=no_index,
                     index_url=index_url,
+                    resolver=resolver,
                 )
-                stored_rec = self.store.ingest_wheel(wheel_path)
-                store_items.append((rpkg, stored_rec, "stored"))
+                store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
+                for rpkg in resolved_pkgs:
+                    existing_store = self.store.find_compatible(
+                        rpkg.name, rpkg.version, env_info.supported_tags, verify=True
+                    )
+                    if existing_store is not None:
+                        store_items.append((rpkg, existing_store, "reused"))
+                    else:
+                        wheel_path = acquire_wheel(
+                            rpkg,
+                            env_info=env_info,
+                            config=self.config,
+                            find_links=find_links or [],
+                            no_index=no_index,
+                            index_url=index_url,
+                        )
+                        stored_rec = self.store.ingest_wheel(wheel_path)
+                        store_items.append((rpkg, stored_rec, "stored"))
 
-        return self._apply_project_packages(
-            project=project,
-            project_dir=project_dir,
-            env_info=env_info,
-            new_dependencies=remaining_deps,
-            store_items=store_items,
-        )
+                return self._apply_project_packages(
+                    project=project,
+                    project_dir=project_dir,
+                    env_info=env_info,
+                    new_dependencies=remaining_deps,
+                    store_items=store_items,
+                    local_packages=set(remaining_local),
+                )
 
     def remove_project(
         self, name: str, *, delete_dir: bool = False
     ) -> tuple[ProjectRecord, int]:
         """Unregister a project and delete its isolated venv (leaving store packages intact for GC)."""
-        project = self.db.delete_project(name)
-        env_path = Path(project.env_path)
-        remove_venv(env_path)
+        recover_pending_transactions(self.config, self.db)
 
-        project_dir = Path(project.project_dir)
-        if delete_dir and project_dir.exists():
-            shutil.rmtree(project_dir)
+        with self.locks.gc_shared(operation="remove_project"):
+            with self.locks.project_lock(
+                name, exclusive=True, operation="remove_project"
+            ):
+                proj = self.db.get_project(name)
+                tx = self.journal.begin(
+                    "project_remove",
+                    "pending",
+                    {
+                        "project_name": proj.name,
+                        "env_path": proj.env_path,
+                        "project_dir": proj.project_dir,
+                        "delete_dir": delete_dir,
+                    },
+                )
+                try:
+                    project = self.db.delete_project(name)
+                    self.journal.advance(tx, "deleted_db")
 
-        unused_count = len(self.db.list_unused_store_packages())
-        return project, unused_count
+                    env_path = Path(project.env_path)
+                    remove_venv(env_path)
+
+                    project_dir = Path(project.project_dir)
+                    if delete_dir and project_dir.exists():
+                        shutil.rmtree(project_dir)
+
+                    self.journal.commit_and_remove(tx)
+                except Exception:
+                    # If DB wasn't deleted yet, clear unstarted journal
+                    try:
+                        self.db.get_project(name)
+                        self.journal.commit_and_remove(tx)
+                    except ProjectNotFoundError:
+                        pass
+                    raise
+
+                unused_count = len(self.db.list_unused_store_packages())
+                return project, unused_count
+
+    def relocate_project(self, name: str, new_project_dir: Path) -> ProjectRecord:
+        """Update registered project_dir when an existing project directory moved with its manifest."""
+        target_dir = new_project_dir.expanduser().resolve()
+        if not target_dir.is_dir():
+            raise ConfigError(f"Target project directory does not exist: {target_dir}")
+        manifest_path = target_dir / MANIFEST_FILENAME
+        if not manifest_path.is_file():
+            raise ConfigError(
+                f"Cannot relocate '{name}': no {MANIFEST_FILENAME} found in {target_dir}"
+            )
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ConfigError(f"Corrupt manifest {manifest_path}: {exc}") from exc
+        if not isinstance(mdata, dict) or mdata.get("name") != name:
+            raise ConfigError(
+                f"Manifest in {target_dir} belongs to '{mdata.get('name') if isinstance(mdata, dict) else None}', expected '{name}'"
+            )
+
+        with self.locks.gc_shared(operation="relocate_project"):
+            with self.locks.project_lock(
+                name, exclusive=True, operation="relocate_project"
+            ):
+                proj = self.db.get_project(name)
+                updated = self.db.update_project_dir(proj.id, target_dir)
+                self.db.sync_projects_json()
+                return updated
+
+    def switch_package_to_local(
+        self, project_name: str, package_name: str
+    ) -> ProjectPackageRecord:
+        """Convert an installed package in a project to local writable copies while preserving regular files."""
+        target_canon = canonicalize_name(package_name)
+        with self.locks.gc_shared(operation="switch_local"):
+            with self.locks.project_lock(
+                project_name, exclusive=True, operation="switch_local"
+            ):
+                proj = self.db.get_project(project_name)
+                env_info = inspect_python_env(Path(proj.env_path))
+                links = self.db.get_project_packages(proj.id)
+
+                target_pp: ProjectPackageRecord | None = None
+                updated_links = []
+                for pp in links:
+                    if canonicalize_name(pp.store_package.name) == target_canon:
+                        target_pp = pp
+                        new_paths = convert_linked_package_to_local(
+                            pp.store_package, env_info, pp.linked_paths
+                        )
+                        updated_links.append(
+                            (
+                                pp.store_package_id,
+                                pp.is_direct,
+                                pp.requested_spec,
+                                new_paths,
+                                "local",
+                            )
+                        )
+                    else:
+                        updated_links.append(
+                            (
+                                pp.store_package_id,
+                                pp.is_direct,
+                                pp.requested_spec,
+                                pp.linked_paths,
+                                pp.storage_mode,
+                            )
+                        )
+
+                if target_pp is None:
+                    raise StoreError(
+                        f"Package '{package_name}' is not registered in project '{project_name}'."
+                    )
+
+                self.db.replace_project_packages(proj.id, updated_links)
+
+                manifest_path = Path(proj.project_dir) / MANIFEST_FILENAME
+                if manifest_path.is_file():
+                    mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    local_list = list(mdata.get("local_packages", []))
+                    if target_canon not in {canonicalize_name(x) for x in local_list}:
+                        local_list.append(target_pp.store_package.name)
+                        write_manifest(
+                            Path(proj.project_dir),
+                            mdata.get("name", proj.name),
+                            mdata.get("python_version", proj.python_version),
+                            list(mdata.get("dependencies", [])),
+                            local_packages=local_list,
+                        )
+
+                self.db.sync_projects_json()
+                for pp in self.db.get_project_packages(proj.id):
+                    if canonicalize_name(pp.store_package.name) == target_canon:
+                        return pp
+                raise StoreError("Unexpected missing package after local switch.")

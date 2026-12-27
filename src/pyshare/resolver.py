@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -22,7 +23,43 @@ from pyshare.exceptions import (
     DependencyResolutionError,
     WheelError,
 )
-from pyshare.wheel import compute_sha256, make_tag_key
+from pyshare.wheel import compute_sha256, make_tag_key, validate_wheel
+
+
+def _pip_runner() -> tuple[list[str], dict[str, str]]:
+    """Locate a working `python -m pip` invocation without modifying system Python."""
+    if importlib.util.find_spec("pip") is not None:
+        return [sys.executable, "-m", "pip"], os.environ.copy()
+
+    # Check system python3-pip-whl wheel (zipimportable via PYTHONPATH)
+    wheel_dir = Path("/usr/share/python-wheels")
+    if wheel_dir.is_dir():
+        pip_wheels = sorted(wheel_dir.glob("pip-*.whl"), reverse=True)
+        if pip_wheels:
+            env = os.environ.copy()
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{pip_wheels[0]}:{existing_pp}" if existing_pp else str(pip_wheels[0])
+            )
+            return [sys.executable, "-m", "pip"], env
+
+    # Fall back to any other python3 interpreter on PATH that has pip
+    for cand in ("python3.14", "python3.13", "python3.12", "python3.11", "python3"):
+        exe = shutil.which(cand)
+        if exe:
+            probe = subprocess.run(
+                [exe, "-c", "import pip"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return [exe, "-m", "pip"], os.environ.copy()
+
+    raise DependencyResolutionError(
+        "No working pip module found for dependency resolution. "
+        "Install python3-pip / python3-pip-whl or pass `--resolver uv`."
+    )
 
 
 @dataclass(frozen=True)
@@ -311,10 +348,9 @@ def _resolve_with_pip(
     config.tmp_dir.mkdir(parents=True, exist_ok=True)
     report_path = config.tmp_dir / f"pip-report-{uuid.uuid4().hex[:8]}.json"
 
+    pip_prefix, pip_env = _pip_runner()
     cmd = [
-        sys.executable,
-        "-m",
-        "pip",
+        *pip_prefix,
         "--python",
         str(env_info.python_executable),
         "install",
@@ -343,7 +379,7 @@ def _resolve_with_pip(
         direct_specs[canonicalize_name(req.name)] = req_str
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             err_msg = res.stderr.strip() or res.stdout.strip()
             raise DependencyResolutionError(
@@ -434,54 +470,69 @@ def acquire_wheel(
     if pkg.wheel_filename:
         cached = config.wheel_cache_dir / pkg.wheel_filename
         if cached.is_file():
-            if not pkg.sha256 or compute_sha256(cached) == pkg.sha256:
-                return cached
-            cached.unlink()
-
-    # 3. Download wheel (or build sdist wheel if allow_sdist) into wheel_cache_dir
-    if pkg.is_wheel:
-        cmd = [
-            sys.executable,
-            "-m",
-            "pip",
-            "--python",
-            str(env_info.python_executable),
-            "download",
-            "--no-deps",
-            "--only-binary",
-            ":all:",
-            "--no-input",
-            "--disable-pip-version-check",
-            "--dest",
-            str(config.wheel_cache_dir),
-        ]
-        if no_index:
-            cmd.append("--no-index")
-        if index_url:
-            cmd.extend(["--index-url", index_url])
-        for extra in extra_index_urls or []:
-            cmd.extend(["--extra-index-url", extra])
-        for fl in find_links or []:
-            cmd.extend(["--find-links", fl])
-        target = pkg.download_url if pkg.download_url else f"{pkg.name}=={pkg.version}"
-        cmd.append(target)
-
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise DependencyResolutionError(
-                f"Failed to download wheel for {pkg.name}=={pkg.version}:\n"
-                f"{res.stderr.strip() or res.stdout.strip()}"
-            )
-        if pkg.wheel_filename:
-            cached = config.wheel_cache_dir / pkg.wheel_filename
-            if cached.is_file():
+            try:
                 if pkg.sha256 and compute_sha256(cached) != pkg.sha256:
                     cached.unlink()
-                    raise WheelError(
-                        f"Downloaded wheel checksum mismatch for {pkg.wheel_filename}"
-                    )
-                return cached
-        raise WheelError(f"Expected downloaded wheel not found for {pkg.name}=={pkg.version}")
+                else:
+                    validate_wheel(cached)
+                    return cached
+            except Exception:
+                if cached.exists():
+                    cached.unlink()
+
+    # 3. Download wheel atomically into tmp_dir before placing in wheel_cache_dir
+    if pkg.is_wheel:
+        pip_prefix, pip_env = _pip_runner()
+        dl_dir = config.tmp_dir / f"dl-{uuid.uuid4().hex[:8]}"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cmd = [
+                *pip_prefix,
+                "--python",
+                str(env_info.python_executable),
+                "download",
+                "--no-deps",
+                "--only-binary",
+                ":all:",
+                "--no-input",
+                "--disable-pip-version-check",
+                "--dest",
+                str(dl_dir),
+            ]
+            if no_index:
+                cmd.append("--no-index")
+            if index_url:
+                cmd.extend(["--index-url", index_url])
+            for extra in extra_index_urls or []:
+                cmd.extend(["--extra-index-url", extra])
+            for fl in find_links or []:
+                cmd.extend(["--find-links", fl])
+            target = pkg.download_url if pkg.download_url else f"{pkg.name}=={pkg.version}"
+            cmd.append(target)
+
+            res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                raise DependencyResolutionError(
+                    f"Failed to download wheel for {pkg.name}=={pkg.version}:\n"
+                    f"{res.stderr.strip() or res.stdout.strip()}"
+                )
+            downloaded = list(dl_dir.glob("*.whl"))
+            if len(downloaded) != 1:
+                raise WheelError(
+                    f"Expected 1 downloaded wheel for {pkg.name}=={pkg.version}, found {len(downloaded)}"
+                )
+            dl_whl = downloaded[0]
+            if pkg.sha256 and compute_sha256(dl_whl) != pkg.sha256:
+                raise WheelError(
+                    f"Downloaded wheel checksum mismatch for {dl_whl.name}"
+                )
+            validate_wheel(dl_whl)
+            dest_name = pkg.wheel_filename or dl_whl.name
+            dest_path = config.wheel_cache_dir / dest_name
+            os.replace(dl_whl, dest_path)
+            return dest_path
+        finally:
+            shutil.rmtree(dl_dir, ignore_errors=True)
 
     # 4. Sdist fallback only when explicitly enabled
     if not allow_sdist:
@@ -489,13 +540,12 @@ def acquire_wheel(
             f"No wheel available for {pkg.name}=={pkg.version}; pass --allow-sdist to build."
         )
 
+    pip_prefix, pip_env = _pip_runner()
     build_dir = config.tmp_dir / f"wheelbuild-{uuid.uuid4().hex[:8]}"
     build_dir.mkdir(parents=True, exist_ok=True)
     try:
         cmd = [
-            sys.executable,
-            "-m",
-            "pip",
+            *pip_prefix,
             "--python",
             str(env_info.python_executable),
             "wheel",
@@ -506,7 +556,7 @@ def acquire_wheel(
             str(build_dir),
             pkg.download_url or f"{pkg.name}=={pkg.version}",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             raise DependencyResolutionError(
                 f"Failed to build wheel for {pkg.name}=={pkg.version}:\n"
@@ -517,8 +567,9 @@ def acquire_wheel(
             raise WheelError(
                 f"Expected 1 built wheel for {pkg.name}=={pkg.version}, found {len(built_wheels)}"
             )
+        validate_wheel(built_wheels[0])
         dest = config.wheel_cache_dir / built_wheels[0].name
-        shutil.move(str(built_wheels[0]), str(dest))
+        os.replace(built_wheels[0], dest)
         return dest
     finally:
         shutil.rmtree(build_dir, ignore_errors=True)

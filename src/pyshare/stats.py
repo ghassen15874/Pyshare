@@ -59,6 +59,15 @@ def compute_storage_stats(config: PyShareConfig, db: RegistryDB) -> StorageStats
     """Analyze physical store size vs virtual duplicated size across projects."""
     projects = db.list_projects()
     store_pkgs = db.list_store_packages()
+    dependents_map = db.get_all_store_dependents()
+
+    local_counts: dict[int, int] = {}
+    with db._connect() as conn:
+        for row in conn.execute(
+            "SELECT store_package_id, COUNT(*) AS cnt FROM project_packages "
+            "WHERE storage_mode = 'local' GROUP BY store_package_id"
+        ).fetchall():
+            local_counts[int(row["store_package_id"])] = int(row["cnt"])
 
     physical_bytes = 0
     physical_disk_bytes = 0
@@ -69,20 +78,22 @@ def compute_storage_stats(config: PyShareConfig, db: RegistryDB) -> StorageStats
     pkg_rows: list[PackageSavings] = []
 
     for sp in store_pkgs:
-        dependents = db.get_store_dependents(sp.id)
+        dependents = dependents_map.get(sp.id, [])
         ref_count = len(dependents)
-        phys = sp.total_bytes
-        virt = phys * ref_count
-        saved = max(0, virt - phys) if ref_count > 0 else 0
+        local_cnt = local_counts.get(sp.id, 0)
+        shared_cnt = max(0, ref_count - local_cnt)
+        phys = sp.total_bytes + (sp.total_bytes * local_cnt)
+        virt = sp.total_bytes * ref_count
+        saved = max(0, (shared_cnt - 1) * sp.total_bytes) if shared_cnt >= 2 else 0
 
         physical_bytes += phys
-        physical_disk_bytes += sp.disk_bytes
+        physical_disk_bytes += sp.disk_bytes + (sp.disk_bytes * local_cnt)
         virtual_bytes += virt
-        if ref_count >= 2:
+        if shared_cnt >= 2:
             shared_count += 1
         elif ref_count == 0:
             unused_count += 1
-            reclaimable_bytes += phys
+            reclaimable_bytes += sp.total_bytes
 
         pkg_rows.append(
             PackageSavings(

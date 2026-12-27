@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from pyshare.db import StorePackageRecord
@@ -53,6 +54,8 @@ def _rewrite_shebang_if_python(raw_bytes: bytes, python_exe: Path) -> bytes:
 def link_package_to_env(
     store_pkg: StorePackageRecord,
     env_info: EnvInfo,
+    *,
+    verify_hashes: bool = True,
 ) -> list[str]:
     """Symlink a store package's files into a project's site-packages and bin/."""
     meta = PackageStore.read_metadata(store_pkg)
@@ -65,12 +68,19 @@ def link_package_to_env(
 
     try:
         # 1. Symlink all purelib/platlib/.dist-info files
-        for rel_posix in sorted(meta.get("files", {}).keys()):
+        file_meta = meta.get("files", {})
+        for rel_posix in sorted(file_meta.keys()):
             src_file = files_root / rel_posix
-            if not src_file.exists():
+            if src_file.is_symlink() or not src_file.is_file():
                 raise LinkError(
-                    f"Missing store file for {store_pkg.name}=={store_pkg.version}: {src_file}"
+                    f"Missing or invalid store file for {store_pkg.name}=={store_pkg.version}: {src_file}"
                 )
+            if verify_hashes:
+                expected_sha = file_meta[rel_posix].get("sha256")
+                if expected_sha and compute_sha256(src_file) != expected_sha:
+                    raise LinkError(
+                        f"Store file integrity mismatch before linking {store_pkg.name}=={store_pkg.version}: {src_file}"
+                    )
             dst_file = env_info.site_packages / rel_posix
             dst_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -160,28 +170,245 @@ def link_package_to_env(
         raise
 
 
-def unlink_paths_from_env(env_info: EnvInfo, linked_paths: list[str]) -> None:
-    """Remove previously linked files/scripts from a project's virtual environment."""
-    candidate_dirs: set[Path] = set()
+def convert_linked_package_to_local(
+    store_pkg: StorePackageRecord,
+    env_info: EnvInfo,
+    linked_paths: list[str],
+    *,
+    verify_hashes: bool = True,
+) -> list[str]:
+    """Convert a project's linked store files to writable local copies, preserving existing regular files."""
+    meta = PackageStore.read_metadata(store_pkg)
+    store_root = Path(store_pkg.store_path)
+    files_root = store_root / "files"
+    prefix_root = store_root / "prefix"
+
     for rel in linked_paths:
         if rel.startswith("site-packages/"):
             sub = rel[len("site-packages/") :]
+            dst = env_info.site_packages / sub
+            src = files_root / sub
+            info = meta.get("files", {}).get(sub, {})
+        elif rel.startswith("prefix/"):
+            sub = rel[len("prefix/") :]
+            dst = env_info.env_path / sub
+            src = prefix_root / sub
+            info = meta.get("prefix_files", {}).get(sub, {})
+        else:
+            continue
+
+        # Preserve pre-existing non-symlink regular files (e.g., external overrides/user edits).
+        if dst.is_file() and not dst.is_symlink():
+            continue
+
+        if src.is_symlink() or not src.is_file():
+            raise LinkError(
+                f"Missing or invalid store file for {store_pkg.name}=={store_pkg.version}: {src}"
+            )
+        if verify_hashes:
+            expected_sha = info.get("sha256")
+            if expected_sha and compute_sha256(src) != expected_sha:
+                raise LinkError(
+                    f"Store file integrity mismatch before converting {store_pkg.name}=={store_pkg.version}: {src}"
+                )
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".pyshare-local-", dir=str(dst.parent))
+        os.close(fd)
+        try:
+            shutil.copy2(src, tmp_name)
+            is_exec = int(info.get("mode", "0o444"), 8) & 0o111
+            os.chmod(tmp_name, 0o755 if is_exec else 0o644)
+            os.replace(tmp_name, dst)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    return list(linked_paths)
+
+
+def copy_package_to_env_writable(
+    store_pkg: StorePackageRecord,
+    env_info: EnvInfo,
+    *,
+    verify_hashes: bool = True,
+) -> list[str]:
+    """Copy a store package into the project's venv as writable local files (fallback for mutable pkgs)."""
+    meta = PackageStore.read_metadata(store_pkg)
+    store_root = Path(store_pkg.store_path)
+    files_root = store_root / "files"
+    scripts_root = store_root / "scripts"
+
+    created_abs: list[Path] = []
+    linked_rel: list[str] = []
+
+    try:
+        file_meta = meta.get("files", {})
+        for rel_posix in sorted(file_meta.keys()):
+            src_file = files_root / rel_posix
+            if src_file.is_symlink() or not src_file.is_file():
+                raise LinkError(
+                    f"Missing or invalid store file for {store_pkg.name}=={store_pkg.version}: {src_file}"
+                )
+            if verify_hashes:
+                expected_sha = file_meta[rel_posix].get("sha256")
+                if expected_sha and compute_sha256(src_file) != expected_sha:
+                    raise LinkError(
+                        f"Store file integrity mismatch before copying {store_pkg.name}=={store_pkg.version}: {src_file}"
+                    )
+            dst_file = env_info.site_packages / rel_posix
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            if dst_file.is_symlink() or dst_file.exists():
+                if dst_file.is_file() and not dst_file.is_symlink() and compute_sha256(dst_file) == compute_sha256(src_file):
+                    linked_rel.append(f"site-packages/{rel_posix}")
+                    continue
+                raise LinkError(
+                    f"Destination conflict in {env_info.site_packages}: {rel_posix} already exists"
+                )
+            shutil.copy2(src_file, dst_file)
+            is_exec = int(file_meta[rel_posix].get("mode", "0o444"), 8) & 0o111
+            os.chmod(dst_file, 0o755 if is_exec else 0o644)
+            created_abs.append(dst_file)
+            linked_rel.append(f"site-packages/{rel_posix}")
+
+        for script_rel in sorted(meta.get("scripts", {}).keys()):
+            src_script = scripts_root / script_rel
+            if not src_script.exists():
+                raise LinkError(f"Missing store script: {src_script}")
+            dst_script = env_info.bin_dir / Path(script_rel).name
+            if dst_script.exists() or dst_script.is_symlink():
+                raise LinkError(f"Script conflict in {env_info.bin_dir}: {dst_script.name}")
+            content = _rewrite_shebang_if_python(
+                src_script.read_bytes(), env_info.python_executable
+            )
+            dst_script.write_bytes(content)
+            os.chmod(dst_script, 0o755)
+            created_abs.append(dst_script)
+            linked_rel.append(f"bin/{dst_script.name}")
+
+        entry_points = meta.get("entry_points", {})
+        for section in ("console_scripts", "gui_scripts"):
+            for script_name, spec in sorted(entry_points.get(section, {}).items()):
+                dst_script = env_info.bin_dir / script_name
+                wrapper = _render_entry_point_script(env_info.python_executable, spec)
+                if dst_script.exists() or dst_script.is_symlink():
+                    if dst_script.is_file() and dst_script.read_text(encoding="utf-8", errors="replace") == wrapper:
+                        linked_rel.append(f"bin/{script_name}")
+                        continue
+                    raise LinkError(
+                        f"Entry-point script conflict in {env_info.bin_dir}: {script_name}"
+                    )
+                dst_script.write_text(wrapper, encoding="utf-8")
+                os.chmod(dst_script, 0o755)
+                created_abs.append(dst_script)
+                linked_rel.append(f"bin/{script_name}")
+
+        return linked_rel
+    except Exception:
+        for path in reversed(created_abs):
+            try:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+        _prune_empty_dirs(
+            {p.parent for p in created_abs if p.parent != env_info.bin_dir},
+            stop_at=env_info.site_packages,
+        )
+        raise
+
+
+def convert_linked_package_to_local(
+    store_pkg: StorePackageRecord,
+    env_info: EnvInfo,
+    linked_paths: list[str],
+    *,
+    verify_hashes: bool = True,
+) -> list[str]:
+    """Convert a project's linked store files to writable local copies, preserving existing regular files."""
+    meta = PackageStore.read_metadata(store_pkg)
+    store_root = Path(store_pkg.store_path)
+    files_root = store_root / "files"
+    prefix_root = store_root / "prefix"
+
+    for rel in linked_paths:
+        if rel.startswith("site-packages/"):
+            sub = rel[len("site-packages/") :]
+            dst = env_info.site_packages / sub
+            src = files_root / sub
+            info = meta.get("files", {}).get(sub, {})
+        elif rel.startswith("prefix/"):
+            sub = rel[len("prefix/") :]
+            dst = env_info.env_path / sub
+            src = prefix_root / sub
+            info = meta.get("prefix_files", {}).get(sub, {})
+        else:
+            continue
+
+        # Preserve pre-existing non-symlink regular files (e.g., external overrides/user edits).
+        if dst.is_file() and not dst.is_symlink():
+            continue
+
+        if src.is_symlink() or not src.is_file():
+            raise LinkError(
+                f"Missing or invalid store file for {store_pkg.name}=={store_pkg.version}: {src}"
+            )
+        if verify_hashes:
+            expected_sha = info.get("sha256")
+            if expected_sha and compute_sha256(src) != expected_sha:
+                raise LinkError(
+                    f"Store file integrity mismatch before converting {store_pkg.name}=={store_pkg.version}: {src}"
+                )
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".pyshare-local-", dir=str(dst.parent))
+        os.close(fd)
+        try:
+            shutil.copy2(src, tmp_name)
+            is_exec = int(info.get("mode", "0o444"), 8) & 0o111
+            os.chmod(tmp_name, 0o755 if is_exec else 0o644)
+            os.replace(tmp_name, dst)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    return list(linked_paths)
+
+
+def unlink_paths_from_env(
+    env_info: EnvInfo,
+    linked_paths: list[str],
+    *,
+    protected_paths: set[str] | None = None,
+) -> None:
+    """Remove previously linked files/scripts from a project's virtual environment."""
+    site_dirs: set[Path] = set()
+    prefix_dirs: set[Path] = set()
+    for rel in linked_paths:
+        if protected_paths and rel in protected_paths:
+            continue
+        if rel.startswith("site-packages/"):
+            sub = rel[len("site-packages/") :]
             target = env_info.site_packages / sub
-            candidate_dirs.add(target.parent)
+            site_dirs.add(target.parent)
         elif rel.startswith("bin/"):
             sub = rel[len("bin/") :]
             target = env_info.bin_dir / sub
         elif rel.startswith("prefix/"):
             sub = rel[len("prefix/") :]
             target = env_info.env_path / sub
-            candidate_dirs.add(target.parent)
+            prefix_dirs.add(target.parent)
         else:
             continue
 
         if target.is_symlink() or target.is_file():
             target.unlink()
 
-    _prune_empty_dirs(candidate_dirs, stop_at=env_info.site_packages)
+    _prune_empty_dirs(site_dirs, stop_at=env_info.site_packages)
+    if prefix_dirs:
+        _prune_empty_dirs(prefix_dirs, stop_at=env_info.env_path)
 
 
 def _prune_empty_dirs(dirs: set[Path], stop_at: Path) -> None:

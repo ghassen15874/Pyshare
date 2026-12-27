@@ -43,3 +43,15 @@ class StoreError(PyShareError):
 
 class IntegrityError(PyShareError):
     """Raised when store or environment integrity verification fails."""
+
+
+class LockTimeoutError(PyShareError):
+    """Raised when acquiring a PyShare lock exceeds the configured timeout."""
+
+
+class TransactionError(PyShareError):
+    """Raised when a transactional boundary or rollback fails."""
+
+
+class RecoveryError(PyShareError):
+    """Raised when crash recovery encounters unrecoverable state."""

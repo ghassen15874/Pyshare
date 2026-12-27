@@ -20,17 +20,17 @@ PyShare separates **physical package storage** (`~/.pyshare/store/`) from **proj
      - **Namespace packages**: Distributions sharing top-level packages (e.g. `google/*`, `jaraco/*`) merge cleanly without directory symlink collisions.
    - `console_scripts`, `gui_scripts`, and `.data/scripts/` wrappers are written per project into `venv/bin/` with the project's own Python shebang.
 
-3. **Registry (`db.py`)**
-   - SQLite (`~/.pyshare/registry/pyshare.db`) enforces `FOREIGN KEY ... ON DELETE RESTRICT` from `project_packages` to `store_packages` so referenced packages cannot be deleted from the DB.
-   - Every committed transaction atomically regenerates `~/.pyshare/registry/projects.json`.
+3. **Registry & Concurrency (`db.py`, `locks.py`)**
+   - SQLite (`~/.pyshare/registry/pyshare.db`) runs with `WAL` journal mode, `busy_timeout=30000`, `BEGIN IMMEDIATE`, and `FOREIGN KEY ... ON DELETE RESTRICT` from `project_packages` to `store_packages`.
+   - Process-safe locking (`~/.pyshare/registry/locks/` via `fcntl.flock`) enforces a strict lock order (`gc` -> `project:<name>` -> `store:<pkg>` -> `registry`) to prevent deadlocks, serialize conflicting mutations, allow parallel installs across independent projects/packages, and detect/recover stale lock metadata.
+   - Every committed transaction atomically regenerates `~/.pyshare/registry/projects.json` inside `registry.lock` with `fsync`.
 
-4. **Resolution & Error Recovery (`resolver.py`, `project.py`)**
+4. **Resolution, Transaction Journal & Crash Recovery (`resolver.py`, `project.py`, `journal.py`)**
    - `pip --python <venv_python> install --dry-run --ignore-installed --report <file>` resolves the combined direct dependencies (`existing + requested`).
-   - Compatible store entries are reused without re-downloading; missing wheels are downloaded into `cache/wheels/`, verified by SHA-256, and ingested into the store **before** mutating the project's environment.
-   - Environment linking tracks created paths and rolls back to the prior state on failure.
-   - `pyshare.json` (manifest) and `pyshare.lock` (exact wheel names, tags, and SHA-256 hashes) are written atomically.
+   - Compatible store entries are verified (`SHA-256`, permissions, ownership, no untracked files) before reuse; missing wheels are downloaded into `cache/tmp/dl-*`, validated, and atomically moved into `cache/wheels/`, then ingested into `store/` under a `store_ingest` journal entry **before** mutating the project's environment.
+   - Project environment mutations run under a `project_install` write-ahead journal (`~/.pyshare/registry/journal/*.json`) capturing before/after links, `pyshare.json`, and `pyshare.lock`. Failures roll back cleanly without removing packages shared with other projects; interrupted transactions recover deterministically and idempotently via automatic startup recovery or `pyshare recover`.
 
 5. **GC, Stats & Integrity (`gc.py`, `stats.py`, `integrity.py`)**
-   - **GC**: Finds `store_packages` with zero `project_packages` references, restores write bits temporarily, removes the store directory, prunes empty parent folders, and deletes the DB row.
-   - **Stats**: Compares physical store bytes (1 copy per store entry) against virtual bytes (`sum(pkg_bytes * ref_count)`).
-   - **Integrity**: Verifies store file existence, SHA-256 digests against `.pyshare-meta.json`, read-only modes, and every project's symlinks/scripts (`--repair` recreates missing/broken project symlinks).
+   - **GC**: Acquires exclusive `gc.lock`, verifies zero `project_packages` references and zero active journal references, atomically moves entries via `gc_delete` journal to `cache/tmp/gc-trash-*` before SQLite deletion and cleanup, and detects/cleans orphaned store directories.
+   - **Stats**: Compares physical store bytes (1 copy per store entry) against virtual bytes (`sum(pkg_bytes * ref_count)`) using single-query dependent aggregation.
+   - **Integrity**: Verifies store file existence, SHA-256 digests against `.pyshare-meta.json`, read-only modes, untracked store files/symlinks, orphaned store directories, registry/lockfile consistency, and every project's `site-packages/`, `bin/`, and `prefix/` symlinks (`--repair` restores broken links and permissions).

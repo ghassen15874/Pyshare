@@ -32,6 +32,14 @@ class PyShareConfig:
         return self.home / "registry"
 
     @property
+    def locks_dir(self) -> Path:
+        return self.registry_dir / "locks"
+
+    @property
+    def journal_dir(self) -> Path:
+        return self.registry_dir / "journal"
+
+    @property
     def db_path(self) -> Path:
         return self.registry_dir / "pyshare.db"
 
@@ -58,11 +66,18 @@ class PyShareConfig:
             self.store_dir,
             self.environments_dir,
             self.registry_dir,
+            self.locks_dir,
+            self.journal_dir,
             self.cache_dir,
             self.wheel_cache_dir,
             self.tmp_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+        for private_dir in (self.locks_dir, self.journal_dir):
+            try:
+                os.chmod(private_dir, 0o700)
+            except OSError:
+                pass
 
 
 def get_config(home: str | Path | None = None) -> PyShareConfig:

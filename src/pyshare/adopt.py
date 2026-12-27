@@ -22,7 +22,9 @@ from pyshare.db import ProjectRecord, RegistryDB, StorePackageRecord
 from pyshare.env import EnvInfo, create_venv, is_tag_set_compatible, remove_venv
 from pyshare.exceptions import ConfigError, ProjectNotFoundError, StoreError
 from pyshare.integrity import _verify_project
+from pyshare.journal import fsync_dir, recover_pending_transactions
 from pyshare.linker import link_package_to_env
+from pyshare.locks import LockManager
 from pyshare.project import write_lockfile, write_manifest
 from pyshare.store import PackageStore
 from pyshare.wheel import _parse_entry_points, compute_sha256, make_writable_recursive
@@ -279,14 +281,23 @@ def _adopt_dist_info_into_store(
             wheel_tags = ["py3-none-any"]
 
     # Check if an ABI-compatible copy of this exact version is ALREADY in the store!
-    existing = store.find_compatible(canon_name, version, env_info.supported_tags)
+    existing = store.find_compatible(canon_name, version, env_info.supported_tags, verify=True)
     if existing is not None:
         return existing, "reused", requires_dist
 
     tag_key = _make_adopted_tag_key(wheel_tags)
-    existing_exact = db.get_store_package(canon_name, version, tag_key)
-    if existing_exact is not None and Path(existing_exact.store_path).is_dir():
-        return existing_exact, "reused", requires_dist
+    locks = LockManager(config)
+    with locks.store_entry_lock(canon_name, version, tag_key, operation="adopt"):
+        existing_after_lock = store.find_compatible(
+            canon_name, version, env_info.supported_tags, verify=True
+        )
+        if existing_after_lock is not None:
+            return existing_after_lock, "reused", requires_dist
+
+        existing_exact = db.get_store_package(canon_name, version, tag_key)
+        if existing_exact is not None and Path(existing_exact.store_path).is_dir():
+            store.verify_entry(existing_exact, verify_hashes=True, verify_permissions=True)
+            return existing_exact, "reused", requires_dist
 
     target_dir = store.entry_path(canon_name, version, tag_key)
     if target_dir.exists() and (target_dir / STORE_META_FILENAME).is_file():
@@ -305,6 +316,46 @@ def _adopt_dist_info_into_store(
             file_count=int(meta_json["file_count"]),
         )
         return rec, "reused", requires_dist
+
+    return _stage_and_commit_adopted(
+        canon_name=canon_name,
+        raw_name=raw_name,
+        version=version,
+        tag_key=tag_key,
+        wheel_tags=wheel_tags,
+        is_purelib=is_purelib,
+        requires_dist=requires_dist,
+        entry_points=entry_points,
+        ep_script_names=ep_script_names,
+        record_entries=record_entries,
+        dist_info_dir=dist_info_dir,
+        site_packages=site_packages,
+        venv_path=venv_path,
+        target_dir=target_dir,
+        config=config,
+        db=db,
+    )
+
+
+def _stage_and_commit_adopted(
+    *,
+    canon_name: str,
+    raw_name: str,
+    version: str,
+    tag_key: str,
+    wheel_tags: list[str],
+    is_purelib: bool,
+    requires_dist: list[str],
+    entry_points: dict,
+    ep_script_names: set[str],
+    record_entries: list[str],
+    dist_info_dir: Path,
+    site_packages: Path,
+    venv_path: Path,
+    target_dir: Path,
+    config: PyShareConfig,
+    db: RegistryDB,
+) -> tuple[StorePackageRecord, str, list[str]]:
 
     # Stage files from existing site-packages into central store
     config.tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -433,6 +484,7 @@ def _adopt_dist_info_into_store(
         target_dir.parent.mkdir(parents=True, exist_ok=True)
         os.replace(stage_dir, target_dir)
         os.chmod(target_dir, 0o555)
+        fsync_dir(target_dir.parent)
 
         store_rec = db.upsert_store_package(
             name=canon_name,
@@ -475,12 +527,46 @@ def migrate_venv(
     python_minor = site_packages.parent.name.replace("python", "", 1)
 
     db = RegistryDB(config)
+    recover_pending_transactions(config, db)
     store = PackageStore(config, db)
+    locks = LockManager(config)
     source_bytes = _dir_size_bytes(venv_path)
 
     project_dir = venv_path.parent
     resolved_name = _unique_project_name(db, project_dir, explicit_name=project_name)
     target_python = _resolve_matching_python(python_minor, python)
+
+    with locks.gc_shared(operation="migrate"):
+        with locks.project_lock(resolved_name, exclusive=True, operation="migrate"):
+            return _migrate_venv_locked(
+                config=config,
+                db=db,
+                store=store,
+                venv_path=venv_path,
+                site_packages=site_packages,
+                python_minor=python_minor,
+                project_dir=project_dir,
+                resolved_name=resolved_name,
+                target_python=target_python,
+                source_bytes=source_bytes,
+                delete_old=delete_old,
+            )
+
+
+def _migrate_venv_locked(
+    *,
+    config: PyShareConfig,
+    db: RegistryDB,
+    store: PackageStore,
+    venv_path: Path,
+    site_packages: Path,
+    python_minor: str,
+    project_dir: Path,
+    resolved_name: str,
+    target_python: str,
+    source_bytes: int,
+    delete_old: bool,
+) -> MigrateResult:
 
     env_path = config.environments_dir / resolved_name
     env_created = False

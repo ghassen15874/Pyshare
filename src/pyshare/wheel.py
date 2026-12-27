@@ -21,6 +21,8 @@ from pyshare.exceptions import UnsupportedWheelLayoutError, WheelError
 
 SUPPORTED_DATA_SUBDIRS = frozenset({"purelib", "platlib", "scripts"})
 MAX_TAG_KEY_LEN = 80
+MAX_MEMBER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB single file safety limit
+MAX_WHEEL_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB total extracted limit
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,8 @@ class WheelInfo:
     dist_info_dir: str
     data_dir: str | None
     entry_points: dict[str, dict[str, str]]
+    pth_files: tuple[str, ...] = ()
+    mutability_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,9 +85,9 @@ def make_tag_key(wheel_filename: str) -> str:
 
 
 def _validate_zip_member(zinfo: zipfile.ZipInfo) -> PurePosixPath:
-    """Validate zip member path and mode for safety."""
+    """Validate zip member path, file type, size, and mode for safety."""
     name = zinfo.filename
-    if "\\" in name or name.startswith("/"):
+    if "\x00" in name or "\\" in name or name.startswith("/"):
         raise WheelError(f"Unsafe path in wheel archive: {name!r}")
     posix_path = PurePosixPath(name)
     if posix_path.is_absolute() or ".." in posix_path.parts:
@@ -91,10 +95,25 @@ def _validate_zip_member(zinfo: zipfile.ZipInfo) -> PurePosixPath:
     if len(posix_path.parts) > 0 and ":" in posix_path.parts[0]:
         raise WheelError(f"Drive-prefixed path in wheel archive: {name!r}")
 
-    unix_mode = (zinfo.external_attr >> 16) & 0o170000
-    if unix_mode == stat.S_IFLNK:
+    unix_type = (zinfo.external_attr >> 16) & 0o170000
+    if unix_type == stat.S_IFLNK:
         raise UnsupportedWheelLayoutError(
             f"Unsupported wheel layout: archive contains symlink entry {name!r}"
+        )
+    if unix_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+        raise UnsupportedWheelLayoutError(
+            f"Unsupported wheel entry type ({oct(unix_type)}) for {name!r}"
+        )
+
+    unix_special_bits = (zinfo.external_attr >> 16) & 0o7000
+    if unix_special_bits != 0:
+        raise WheelError(
+            f"Unsafe special permission bits ({oct(unix_special_bits)}) on wheel entry {name!r}"
+        )
+
+    if zinfo.file_size < 0 or zinfo.file_size > MAX_MEMBER_BYTES:
+        raise WheelError(
+            f"Wheel entry {name!r} exceeds maximum allowed size ({zinfo.file_size} bytes)"
         )
     return posix_path
 
@@ -140,11 +159,28 @@ def validate_wheel(wheel_path: Path) -> WheelInfo:
         dist_info_candidates: set[str] = set()
         data_dir_candidates: set[str] = set()
         members: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
+        seen_member_paths: set[str] = set()
+        declared_total_bytes = 0
+        pth_files: list[str] = []
 
         for zinfo in zf.infolist():
             pp = _validate_zip_member(zinfo)
             if not pp.parts:
                 continue
+            norm_member = pp.as_posix()
+            if not zinfo.is_dir():
+                if norm_member in seen_member_paths:
+                    raise WheelError(
+                        f"Duplicate entry {norm_member!r} in wheel '{wheel_path.name}'"
+                    )
+                seen_member_paths.add(norm_member)
+                declared_total_bytes += zinfo.file_size
+                if declared_total_bytes > MAX_WHEEL_EXTRACT_BYTES:
+                    raise WheelError(
+                        f"Wheel '{wheel_path.name}' declared uncompressed size exceeds limit"
+                    )
+                if len(pp.parts) == 1 and norm_member.endswith(".pth"):
+                    pth_files.append(norm_member)
             members.append((zinfo, pp))
             top = pp.parts[0]
             if top.endswith(".dist-info"):
@@ -224,6 +260,26 @@ def validate_wheel(wheel_path: Path) -> WheelInfo:
             ep_text = zf.read(ep_member).decode("utf-8", errors="replace")
             entry_points = _parse_entry_points(ep_text)
 
+        mutability_warnings: list[str] = []
+        for pth in pth_files:
+            try:
+                pth_text = zf.read(pth).decode("utf-8", errors="replace")
+            except Exception:
+                pth_text = ""
+            if "import " in pth_text or "import\t" in pth_text:
+                mutability_warnings.append(
+                    f"Executable .pth file '{pth}' runs code at Python startup"
+                )
+            else:
+                mutability_warnings.append(
+                    f"Ships site customization .pth file '{pth}'"
+                )
+        for member_name in seen_member_paths:
+            if member_name.endswith((".sqlite", ".sqlite3", ".db")) and ".dist-info/" not in member_name:
+                mutability_warnings.append(
+                    f"Ships database file '{member_name}' (may require `--local` if modified in place)"
+                )
+
     wheel_sha256 = compute_sha256(wheel_path)
     return WheelInfo(
         wheel_path=wheel_path,
@@ -238,6 +294,8 @@ def validate_wheel(wheel_path: Path) -> WheelInfo:
         dist_info_dir=dist_info_dir,
         data_dir=data_dir,
         entry_points=entry_points,
+        pth_files=tuple(sorted(pth_files)),
+        mutability_warnings=tuple(mutability_warnings),
     )
 
 
@@ -282,9 +340,14 @@ def extract_wheel_to_store(
     target_dir: Path,
     tmp_dir: Path,
     wheel_info: WheelInfo | None = None,
+    stage_dir: Path | None = None,
 ) -> ExtractedWheel:
     """Validate and atomically extract a wheel into an immutable store entry."""
     info = wheel_info or validate_wheel(wheel_path)
+
+    # Check that target_dir and its managed parents inside store are not symlinks
+    if target_dir.is_symlink():
+        raise WheelError(f"Unsafe symlink at store target path: {target_dir}")
 
     if target_dir.exists():
         meta_path = target_dir / STORE_META_FILENAME
@@ -299,7 +362,9 @@ def extract_wheel_to_store(
             )
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    stage_dir = tmp_dir / f"stage-{info.name}-{info.version}-{uuid.uuid4().hex[:8]}"
+    stage_dir = stage_dir or (
+        tmp_dir / f"stage-{info.name}-{info.version}-{uuid.uuid4().hex[:8]}"
+    )
     files_root = stage_dir / "files"
     scripts_root = stage_dir / "scripts"
     files_root.mkdir(parents=True, exist_ok=True)
@@ -346,7 +411,21 @@ def extract_wheel_to_store(
                 dest_path.parent.mkdir(parents=True, exist_ok=True)
 
                 with zf.open(zinfo, "r") as src, dest_path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    copied_bytes = 0
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        copied_bytes += len(chunk)
+                        if total_bytes + copied_bytes > MAX_WHEEL_EXTRACT_BYTES:
+                            raise WheelError(
+                                f"Extracted size exceeds limit while extracting {info.wheel_filename}"
+                            )
+                        dst.write(chunk)
+                if copied_bytes != zinfo.file_size:
+                    raise WheelError(
+                        f"Corrupt wheel member {zinfo.filename!r}: expected {zinfo.file_size} bytes, got {copied_bytes}"
+                    )
 
                 unix_perm = (zinfo.external_attr >> 16) & 0o777
                 is_exec = bool(unix_perm & 0o111) or dest_base == scripts_root
@@ -379,13 +458,17 @@ def extract_wheel_to_store(
             "total_bytes": total_bytes,
             "disk_bytes": disk_bytes,
             "file_count": file_count,
+            "pth_files": list(info.pth_files),
+            "mutability_warnings": list(info.mutability_warnings),
             "files": file_records,
             "scripts": script_records,
             "entry_points": info.entry_points,
         }
-        (stage_dir / STORE_META_FILENAME).write_text(
-            json.dumps(meta_payload, indent=2) + "\n", encoding="utf-8"
-        )
+        meta_file = stage_dir / STORE_META_FILENAME
+        with meta_file.open("w", encoding="utf-8") as mf:
+            mf.write(json.dumps(meta_payload, indent=2) + "\n")
+            mf.flush()
+            os.fsync(mf.fileno())
 
         _harden_permissions(stage_dir, file_modes)
 
@@ -393,6 +476,22 @@ def extract_wheel_to_store(
         try:
             os.replace(stage_dir, target_dir)
             os.chmod(target_dir, 0o555)
+            for parent_to_sync in (
+                target_dir.parent,
+                target_dir.parent.parent,
+                target_dir.parent.parent.parent,
+            ):
+                if parent_to_sync.is_dir():
+                    dfd = os.open(
+                        parent_to_sync,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                    )
+                    try:
+                        os.fsync(dfd)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(dfd)
         except OSError:
             if target_dir.exists() and (target_dir / STORE_META_FILENAME).exists():
                 make_writable_recursive(stage_dir)

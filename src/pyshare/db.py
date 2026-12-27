@@ -14,6 +14,7 @@ from typing import Iterator
 
 from pyshare.config import PyShareConfig
 from pyshare.exceptions import ProjectExistsError, ProjectNotFoundError, StoreError
+from pyshare.locks import LockManager
 
 
 def utc_now_iso() -> str:
@@ -61,6 +62,7 @@ class ProjectPackageRecord:
     linked_paths: list[str]
     installed_at: str
     store_package: StorePackageRecord
+    storage_mode: str = "shared"
 
 
 SCHEMA_SQL = """
@@ -101,6 +103,7 @@ CREATE TABLE IF NOT EXISTS project_packages (
     requested_spec TEXT,
     linked_paths_json TEXT NOT NULL,
     installed_at TEXT NOT NULL,
+    storage_mode TEXT NOT NULL DEFAULT 'shared',
     UNIQUE(project_id, store_package_id)
 );
 
@@ -116,34 +119,78 @@ class RegistryDB:
     def __init__(self, config: PyShareConfig) -> None:
         self.config = config
         self.config.ensure_dirs()
+        self._locks = LockManager(config)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.config.db_path)
+        conn = sqlite3.connect(
+            self.config.db_path,
+            timeout=30.0,
+            isolation_level=None,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA synchronous = FULL")
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(SCHEMA_SQL)
-        if not self.config.projects_json_path.exists():
-            self.sync_projects_json()
+        is_new = not self.config.db_path.exists()
+        with self._locks.registry_lock(operation="init_schema"):
+            conn = self._connect()
+            try:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                except sqlite3.Error:
+                    pass
+                conn.executescript(SCHEMA_SQL)
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(project_packages)").fetchall()
+                }
+                if "storage_mode" not in cols:
+                    conn.execute(
+                        "ALTER TABLE project_packages ADD COLUMN storage_mode TEXT NOT NULL DEFAULT 'shared'"
+                    )
+            finally:
+                conn.close()
+            if is_new and self.config.db_path.exists():
+                try:
+                    os.chmod(self.config.db_path, 0o600)
+                except OSError:
+                    pass
+            if not self.config.projects_json_path.exists():
+                self._sync_projects_json_unlocked()
+
+    def checkpoint(self) -> None:
+        """Checkpoint SQLite WAL cleanly into the main database file."""
+        with self._locks.registry_lock(operation="wal_checkpoint"):
+            conn = self._connect()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Run a database transaction and sync projects.json on commit."""
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN")
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-        self.sync_projects_json()
+        """Run a process-locked SQLite IMMEDIATE transaction and sync projects.json."""
+        with self._locks.registry_lock(operation="db_tx"):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+            self._sync_projects_json_unlocked()
 
     @staticmethod
     def _row_to_project(row: sqlite3.Row) -> ProjectRecord:
@@ -254,6 +301,22 @@ class RegistryDB:
                 (utc_now_iso(), project_id),
             )
 
+    def update_project_dir(self, project_id: int, new_project_dir: Path) -> ProjectRecord:
+        """Update registered project_dir atomically and return the updated record."""
+        resolved = str(new_project_dir.resolve())
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE projects SET project_dir = ?, updated_at = ? WHERE id = ?",
+                (resolved, now, project_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if row is None:
+                raise ProjectNotFoundError(f"Project id={project_id} is not registered.")
+            return self._row_to_project(row)
+
     # --- Store Package CRUD ---
 
     def upsert_store_package(
@@ -359,6 +422,22 @@ class RegistryDB:
             ).fetchall()
             return [row["name"] for row in rows]
 
+    def get_all_store_dependents(self) -> dict[int, list[str]]:
+        """Fetch dependents for every store package in a single SQL query."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT pp.store_package_id, p.name
+                FROM project_packages pp
+                JOIN projects p ON p.id = pp.project_id
+                ORDER BY pp.store_package_id, p.name
+                """
+            ).fetchall()
+        result: dict[int, list[str]] = {}
+        for row in rows:
+            result.setdefault(int(row["store_package_id"]), []).append(row["name"])
+        return result
+
     def list_unused_store_packages(self) -> list[StorePackageRecord]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -401,6 +480,7 @@ class RegistryDB:
                     pp.requested_spec,
                     pp.linked_paths_json,
                     pp.installed_at AS pp_installed_at,
+                    pp.storage_mode AS pp_storage_mode,
                     sp.*
                 FROM project_packages pp
                 JOIN store_packages sp ON sp.id = pp.store_package_id
@@ -436,6 +516,7 @@ class RegistryDB:
                         linked_paths=json.loads(row["linked_paths_json"]),
                         installed_at=row["pp_installed_at"],
                         store_package=sp,
+                        storage_mode=row["pp_storage_mode"] or "shared",
                     )
                 )
             return results
@@ -443,7 +524,7 @@ class RegistryDB:
     def replace_project_packages(
         self,
         project_id: int,
-        links: list[tuple[int, bool, str | None, list[str]]],
+        links: list[tuple[int, bool, str | None, list[str]] | tuple[int, bool, str | None, list[str], str]],
     ) -> None:
         """Replace all linked package records for a project atomically."""
         now = utc_now_iso()
@@ -451,13 +532,18 @@ class RegistryDB:
             conn.execute(
                 "DELETE FROM project_packages WHERE project_id = ?", (project_id,)
             )
-            for store_pkg_id, is_direct, requested_spec, linked_paths in links:
+            for item in links:
+                if len(item) == 5:
+                    store_pkg_id, is_direct, requested_spec, linked_paths, storage_mode = item
+                else:
+                    store_pkg_id, is_direct, requested_spec, linked_paths = item
+                    storage_mode = "shared"
                 conn.execute(
                     """
                     INSERT INTO project_packages (
                         project_id, store_package_id, is_direct,
-                        requested_spec, linked_paths_json, installed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        requested_spec, linked_paths_json, installed_at, storage_mode
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         project_id,
@@ -466,6 +552,7 @@ class RegistryDB:
                         requested_spec,
                         json.dumps(linked_paths),
                         now,
+                        storage_mode,
                     ),
                 )
             conn.execute(
@@ -475,7 +562,13 @@ class RegistryDB:
 
     def sync_projects_json(self) -> None:
         """Write an atomic human-readable snapshot to ~/.pyshare/registry/projects.json."""
-        with self._connect() as conn:
+        with self._locks.registry_lock(operation="sync_projects_json"):
+            self._sync_projects_json_unlocked()
+
+    def _sync_projects_json_unlocked(self) -> None:
+        """Caller must hold registry_lock."""
+        conn = self._connect()
+        try:
             projects = conn.execute("SELECT * FROM projects ORDER BY name").fetchall()
             data: dict[str, object] = {
                 "schema_version": 1,
@@ -487,7 +580,7 @@ class RegistryDB:
                 pkg_rows = conn.execute(
                     """
                     SELECT sp.name, sp.version, sp.tag_key, sp.store_path,
-                           pp.is_direct, pp.requested_spec, pp.installed_at
+                           pp.is_direct, pp.requested_spec, pp.installed_at, pp.storage_mode
                     FROM project_packages pp
                     JOIN store_packages sp ON sp.id = pp.store_package_id
                     WHERE pp.project_id = ?
@@ -509,6 +602,7 @@ class RegistryDB:
                             "tag": r["tag_key"],
                             "direct": bool(r["is_direct"]),
                             "spec": r["requested_spec"],
+                            "storage_mode": r["storage_mode"] or "shared",
                             "store_path": r["store_path"],
                             "installed_at": r["installed_at"],
                         }
@@ -516,6 +610,8 @@ class RegistryDB:
                     ],
                 }
             data["projects"] = proj_map
+        finally:
+            conn.close()
 
         target = self.config.projects_json_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -526,7 +622,18 @@ class RegistryDB:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2)
                 fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_name, target)
+            flags = os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0))
+            try:
+                dfd = os.open(target.parent, flags)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError:
+                pass
         except Exception:
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
