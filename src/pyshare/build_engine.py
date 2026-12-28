@@ -35,6 +35,7 @@ from pyshare.journal import (
     TransactionJournal,
     fsync_dir,
     recover_pending_transactions,
+    remove_owned_build_path,
 )
 from pyshare.linker import link_package_to_env
 from pyshare.locks import LockManager
@@ -284,7 +285,8 @@ class BuildEngine:
         if not source_path.exists():
             raise SdistError(f"Build source does not exist: {source}")
 
-        recover_pending_transactions(self.config, self.db)
+        # Non-blocking stale recovery prevents serializing concurrent live builds behind gc_exclusive
+        recover_pending_transactions(self.config, self.db, wait_for_lock=False)
         self._check_tmp_disk_space(min_free_bytes)
 
         is_archive = source_path.is_file()
@@ -585,15 +587,31 @@ class BuildEngine:
                 )
         finally:
             cleanup_ok = True
+            cleanup_errors: list[str] = []
             for d in reversed(created_dirs):
-                if not d.exists() and not d.is_symlink():
-                    continue
                 try:
-                    if d.is_symlink():
-                        d.unlink()
-                    else:
-                        shutil.rmtree(d)
-                except OSError:
+                    removed, _is_owned = remove_owned_build_path(
+                        self.config.tmp_dir, d, ignore_errors=False
+                    )
+                    if not removed:
+                        cleanup_ok = False
+                except OSError as exc:
                     cleanup_ok = False
+                    cleanup_errors.append(f"{d.name}: {exc}")
             if cleanup_ok:
                 self.journal.commit_and_remove(tx)
+            elif cleanup_errors:
+                import sys
+
+                active_exc = sys.exc_info()[1]
+                if active_exc is not None:
+                    if hasattr(active_exc, "add_note"):
+                        active_exc.add_note(
+                            "Build cleanup also failed (journal preserved for recovery): "
+                            + "; ".join(cleanup_errors)
+                        )
+                else:
+                    raise BuildError(
+                        "Failed cleaning build staging directories: "
+                        + "; ".join(cleanup_errors)
+                    )

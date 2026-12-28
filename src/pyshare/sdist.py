@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import lzma
 import os
 import posixpath
 import re
@@ -9,6 +10,7 @@ import shutil
 import stat
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,18 @@ DEFAULT_LEGACY_BUILD_BACKEND = "setuptools.build_meta:__legacy__"
 MAX_SDIST_MEMBER_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_SDIST_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_SDIST_FILES = 50_000
+MAX_SYMLINK_TARGET_BYTES = 4096
+MAX_SYMLINK_HOPS = 8
 _COPY_CHUNK_SIZE = 256 * 1024
+
+_ARCHIVE_READ_ERRORS = (
+    tarfile.TarError,
+    zipfile.BadZipFile,
+    zlib.error,
+    lzma.LZMAError,
+    EOFError,
+    OSError,
+)
 
 _BACKEND_SPEC_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
@@ -235,8 +248,8 @@ def _strip_prefix(rel_posix: str, prefix: str | None) -> str | None:
     return rel_posix
 
 
-def _validate_symlink_target(link_rel_posix: str, link_target: str) -> str:
-    """Ensure symlink target stays lexically within archive destination root."""
+def _validate_symlink_target_syntax(link_rel_posix: str, link_target: str) -> str:
+    """Validate symlink target syntax and lexical containment within archive root."""
     if not link_target or "\x00" in link_target or "\\" in link_target:
         raise SdistError(
             f"Unsafe symlink target {link_target!r} at {link_rel_posix}"
@@ -254,28 +267,128 @@ def _validate_symlink_target(link_rel_posix: str, link_target: str) -> str:
         raise SdistError(
             f"Symlink escape outside archive root: {link_rel_posix} -> {link_target!r}"
         )
-    return resolved_rel
+    return link_target
 
 
-def _check_ancestor_not_symlink(rel_posix: str, symlinks: dict[str, str]) -> None:
-    parts = rel_posix.split("/")
-    for idx in range(1, len(parts)):
-        ancestor = "/".join(parts[:idx])
-        if ancestor in symlinks:
+def _resolve_symlink_target_in_table(
+    link_rel_posix: str,
+    symlinks: dict[str, str],
+    *,
+    max_hops: int = MAX_SYMLINK_HOPS,
+) -> str:
+    """Resolve a symlink's target segment-by-segment across all archive symlinks.
+
+    Unlike pure lexical `normpath`, this evaluates intermediate symlink prefixes
+    so tricks like `d1/d2/d3/link1 -> ../../..` combined with
+    `link2 -> d1/d2/d3/link1/../../evil` or multi-segment symlink chains/cycles
+    are detected regardless of member order in the archive.
+    """
+    parent = posixpath.dirname(link_rel_posix)
+    initial_segments = (parent.split("/") if parent else []) + symlinks[link_rel_posix].split("/")
+
+    queue: list[str] = [s for s in initial_segments if s and s != "."]
+    stack: list[str] = []
+    hops = 0
+
+    while queue:
+        seg = queue.pop(0)
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if not stack:
+                raise SdistError(
+                    f"Symlink escape outside archive root via chain at '{link_rel_posix}'"
+                )
+            stack.pop()
+            continue
+
+        stack.append(seg)
+        prefix = "/".join(stack)
+        if prefix in symlinks:
+            hops += 1
+            if hops > max_hops:
+                raise SdistError(
+                    f"Cyclic or deep symlink chain starting at '{link_rel_posix}'"
+                )
+            # Replace resolved symlink prefix with its parent + target segments
+            sym_parent = posixpath.dirname(prefix)
+            stack = sym_parent.split("/") if sym_parent else []
+            target_parts = [p for p in symlinks[prefix].split("/") if p and p != "."]
+            queue = target_parts + queue
+
+    return "/".join(stack) if stack else "."
+
+
+def _validate_archive_graph(
+    explicit_kinds: dict[str, str],
+    implicit_dirs: set[str],
+    symlinks: dict[str, str],
+    hardlinks: list[tuple[str, str]],
+) -> None:
+    """Perform order-independent conflict, ancestor, hardlink, and symlink validation."""
+    # 1. Every implicit parent directory must not collide with any non-directory member
+    for ancestor in sorted(implicit_dirs):
+        existing_kind = explicit_kinds.get(ancestor)
+        if existing_kind is not None and existing_kind != "dir":
+            if existing_kind == "symlink":
+                raise SdistError(
+                    f"Archive entry traverses through symlink ancestor '{ancestor}'"
+                )
             raise SdistError(
-                f"Archive entry '{rel_posix}' traverses through symlink ancestor '{ancestor}'"
+                f"Archive conflict: '{ancestor}' ({existing_kind}) collides with implicit parent directory"
             )
 
+    # 2. Check every entry's ancestors independently of member iteration order
+    for rel in sorted(explicit_kinds.keys()):
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            ancestor = "/".join(parts[:idx])
+            anc_kind = explicit_kinds.get(ancestor)
+            if anc_kind is not None and anc_kind != "dir":
+                if anc_kind == "symlink":
+                    raise SdistError(
+                        f"Archive entry '{rel}' traverses through symlink ancestor '{ancestor}'"
+                    )
+                raise SdistError(
+                    f"Archive entry '{rel}' has non-directory ancestor '{ancestor}' ({anc_kind})"
+                )
 
-def _check_symlink_chains(symlinks: dict[str, str]) -> None:
-    for start, first_target in symlinks.items():
-        cur = first_target
-        hops = 0
-        while cur in symlinks:
-            hops += 1
-            if hops > 8:
-                raise SdistError(f"Cyclic or deep symlink chain starting at '{start}'")
-            cur = symlinks[cur]
+    # 3. Validate hardlinks strictly target an existing regular file
+    for link_rel, target_rel in hardlinks:
+        if explicit_kinds.get(target_rel) != "file":
+            raise SdistError(
+                f"Hardlink escape or invalid target in archive: {link_rel} -> {target_rel!r}"
+            )
+
+    # 4. Validate all symlink chains and multi-segment targets across full symlink table
+    for sym_rel in sorted(symlinks.keys()):
+        _resolve_symlink_target_in_table(sym_rel, symlinks)
+
+
+def _open_regular_file_nofollow(dst_path: Path, mode: int = 0o600):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dst_path, flags, mode)
+    return os.fdopen(fd, "wb")
+
+
+def _ensure_dir_nofollow(dir_path: Path, root: Path) -> None:
+    """Create directory components iteratively without following any symlinks."""
+    rel_parts = dir_path.relative_to(root).parts if dir_path != root else ()
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SdistError(
+                f"Refusing to traverse symlink during extraction: {cur.relative_to(root)}"
+            )
+        if not cur.exists():
+            cur.mkdir(mode=0o755)
+        elif not cur.is_dir():
+            raise SdistError(
+                f"Expected directory during extraction, found non-directory: {cur.relative_to(root)}"
+            )
 
 
 def _stream_copy_bounded(
@@ -286,21 +399,28 @@ def _stream_copy_bounded(
     remaining_total: int,
 ) -> int:
     written = 0
-    with dst_path.open("wb") as out_fh:
-        while True:
-            chunk = src_fh.read(_COPY_CHUNK_SIZE)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > max_member_bytes:
-                raise SdistError(
-                    f"Archive member exceeds uncompressed byte limit ({max_member_bytes} bytes): {dst_path.name}"
-                )
-            if written > remaining_total:
-                raise SdistError(
-                    "Archive total uncompressed size exceeds safety budget."
-                )
-            out_fh.write(chunk)
+    try:
+        with _open_regular_file_nofollow(dst_path, 0o600) as out_fh:
+            while True:
+                chunk = src_fh.read(_COPY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_member_bytes:
+                    raise SdistError(
+                        f"Archive member exceeds uncompressed byte limit ({max_member_bytes} bytes): {dst_path.name}"
+                    )
+                if written > remaining_total:
+                    raise SdistError(
+                        "Archive total uncompressed size exceeds safety budget."
+                    )
+                out_fh.write(chunk)
+    except SdistError:
+        raise
+    except _ARCHIVE_READ_ERRORS as exc:
+        raise SdistError(
+            f"Corrupt or truncated archive stream while extracting '{dst_path.name}': {exc}"
+        ) from exc
     return written
 
 
@@ -313,18 +433,24 @@ def _extract_tar_safe(
     max_files: int,
 ) -> SafeSdistExtractionResult:
     try:
-        tf = tarfile.open(archive_path, mode="r:*")
-    except (tarfile.TarError, OSError) as exc:
+        tf_cm = tarfile.open(archive_path, mode="r:*")
+    except _ARCHIVE_READ_ERRORS as exc:
         raise SdistError(f"Failed opening source archive {archive_path}: {exc}") from exc
 
-    with tf:
-        members = tf.getmembers()
+    with tf_cm as tf:
+        try:
+            members = tf.getmembers()
+        except _ARCHIVE_READ_ERRORS as exc:
+            raise SdistError(
+                f"Corrupt or truncated tar archive '{archive_path.name}': {exc}"
+            ) from exc
+
         if len(members) > max_files:
             raise SdistError(
                 f"Archive contains {len(members)} entries, exceeding limit ({max_files})."
             )
 
-        raw_records: list[tuple[tarfile.TarInfo, str, bool]] = []
+        raw_records: list[tuple[tarfile.TarInfo, str, str]] = []
         raw_paths_for_prefix: list[str] = []
         for m in members:
             if m.ischr() or m.isblk() or m.isfifo() or m.isdev():
@@ -338,52 +464,61 @@ def _extract_tar_safe(
             norm = _normalize_archive_member_path(m.name)
             if norm is None:
                 continue
-            raw_records.append((m, norm, m.isdir()))
-            raw_paths_for_prefix.append(norm)
-
-        stripped_prefix = _detect_single_top_prefix(raw_paths_for_prefix)
-
-        planned: list[tuple[tarfile.TarInfo, str]] = []
-        seen_paths: dict[str, str] = {}
-        seen_regular_files: set[str] = set()
-        symlinks: dict[str, str] = {}
-        declared_total = 0
-
-        for m, norm, is_dir in raw_records:
-            rel = _strip_prefix(norm, stripped_prefix)
-            if rel is None:
-                continue
-
             kind = (
                 "dir"
-                if is_dir
+                if m.isdir()
                 else "symlink"
                 if m.issym()
                 else "hardlink"
                 if m.islnk()
                 else "file"
             )
-            if rel in seen_paths:
+            raw_records.append((m, norm, kind))
+            raw_paths_for_prefix.append(norm)
+
+        stripped_prefix = _detect_single_top_prefix(raw_paths_for_prefix)
+
+        dirs_plan: list[str] = []
+        files_plan: list[tuple[tarfile.TarInfo, str]] = []
+        hardlinks_plan: list[tuple[str, str]] = []
+        symlinks_plan: list[tuple[str, str]] = []
+
+        explicit_kinds: dict[str, str] = {}
+        implicit_dirs: set[str] = set()
+        symlinks: dict[str, str] = {}
+        declared_total = 0
+
+        for m, norm, kind in raw_records:
+            rel = _strip_prefix(norm, stripped_prefix)
+            if rel is None:
+                continue
+
+            if rel in explicit_kinds:
                 raise SdistError(
                     f"Duplicate or conflicting archive entry for '{rel}' "
-                    f"({seen_paths[rel]} vs {kind})"
+                    f"({explicit_kinds[rel]} vs {kind})"
                 )
-            seen_paths[rel] = kind
+            explicit_kinds[rel] = kind
 
-            _check_ancestor_not_symlink(rel, symlinks)
+            parts = rel.split("/")
+            for idx in range(1, len(parts)):
+                implicit_dirs.add("/".join(parts[:idx]))
 
-            if kind == "symlink":
-                target_rel = _validate_symlink_target(rel, m.linkname)
-                symlinks[rel] = target_rel
+            if kind == "dir":
+                dirs_plan.append(rel)
+            elif kind == "symlink":
+                symlinks[rel] = _validate_symlink_target_syntax(rel, m.linkname)
+                symlinks_plan.append((rel, m.linkname))
             elif kind == "hardlink":
                 raw_link = _normalize_archive_member_path(m.linkname, allow_root_dot=False)
                 assert raw_link is not None
                 link_rel = _strip_prefix(raw_link, stripped_prefix)
-                if not link_rel or link_rel not in seen_regular_files:
+                if not link_rel:
                     raise SdistError(
                         f"Hardlink escape or invalid target in archive: {rel} -> {m.linkname!r}"
                     )
-            elif kind == "file":
+                hardlinks_plan.append((rel, link_rel))
+            else:
                 if m.size < 0 or m.size > max_member_bytes:
                     raise SdistError(
                         f"Archive member '{rel}' size ({m.size}) exceeds limit ({max_member_bytes})."
@@ -393,56 +528,58 @@ def _extract_tar_safe(
                     raise SdistError(
                         f"Archive total size ({declared_total}) exceeds limit ({max_total_bytes})."
                     )
-                seen_regular_files.add(rel)
+                files_plan.append((m, rel))
 
-            planned.append((m, rel))
-
-        _check_symlink_chains(symlinks)
+        _validate_archive_graph(explicit_kinds, implicit_dirs, symlinks, hardlinks_plan)
 
         dest_root = dest_dir.resolve()
         total_written = 0
         file_count = 0
 
-        for m, rel in planned:
-            dst = dest_dir / rel
-            if m.isdir():
-                dst.mkdir(parents=True, exist_ok=True)
-                os.chmod(dst, 0o755)
-                continue
+        # Extract in strict order: dirs -> regular files -> hardlinks -> symlinks
+        for rel in sorted(dirs_plan):
+            _ensure_dir_nofollow(dest_root / rel, dest_root)
 
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            resolved_parent = dst.parent.resolve()
-            if not resolved_parent.is_relative_to(dest_root):
-                raise SdistError(
-                    f"Resolved extraction parent escaped destination root: {rel}"
-                )
-
-            if m.issym():
-                os.symlink(m.linkname, dst)
-            elif m.islnk():
-                raw_link = _normalize_archive_member_path(m.linkname, allow_root_dot=False)
-                assert raw_link is not None
-                link_rel = _strip_prefix(raw_link, stripped_prefix)
-                assert link_rel is not None
-                src_target = (dest_dir / link_rel).resolve()
-                if not src_target.is_relative_to(dest_root) or not src_target.is_file():
-                    raise SdistError(f"Invalid hardlink target at extraction: {rel}")
-                os.link(src_target, dst)
-            else:
+        for m, rel in files_plan:
+            dst = dest_root / rel
+            _ensure_dir_nofollow(dst.parent, dest_root)
+            try:
                 src_fh = tf.extractfile(m)
-                if src_fh is None:
-                    raise SdistError(f"Could not read regular archive member: {rel}")
-                with src_fh:
-                    written = _stream_copy_bounded(
-                        src_fh,
-                        dst,
-                        max_member_bytes=max_member_bytes,
-                        remaining_total=max_total_bytes - total_written,
-                    )
-                total_written += written
-                file_count += 1
-                perm = 0o755 if (m.mode & 0o111) else 0o644
-                os.chmod(dst, perm)
+            except _ARCHIVE_READ_ERRORS as exc:
+                raise SdistError(
+                    f"Corrupt tar entry '{rel}': {exc}"
+                ) from exc
+            if src_fh is None:
+                raise SdistError(f"Could not read regular archive member: {rel}")
+            with src_fh:
+                written = _stream_copy_bounded(
+                    src_fh,
+                    dst,
+                    max_member_bytes=max_member_bytes,
+                    remaining_total=max_total_bytes - total_written,
+                )
+            total_written += written
+            file_count += 1
+            perm = 0o755 if (m.mode & 0o111) else 0o644
+            os.chmod(dst, perm)
+
+        for rel, target_rel in hardlinks_plan:
+            dst = dest_root / rel
+            _ensure_dir_nofollow(dst.parent, dest_root)
+            src_target = dest_root / target_rel
+            resolved_src = src_target.resolve()
+            if (
+                src_target.is_symlink()
+                or not resolved_src.is_relative_to(dest_root)
+                or not src_target.is_file()
+            ):
+                raise SdistError(f"Invalid hardlink target at extraction: {rel}")
+            os.link(src_target, dst)
+
+        for rel, linkname in symlinks_plan:
+            dst = dest_root / rel
+            _ensure_dir_nofollow(dst.parent, dest_root)
+            os.symlink(linkname, dst)
 
     return SafeSdistExtractionResult(
         archive_path=archive_path,
@@ -462,18 +599,24 @@ def _extract_zip_safe(
     max_files: int,
 ) -> SafeSdistExtractionResult:
     try:
-        zf = zipfile.ZipFile(archive_path, "r")
-    except (zipfile.BadZipFile, OSError) as exc:
+        zf_cm = zipfile.ZipFile(archive_path, "r")
+    except _ARCHIVE_READ_ERRORS as exc:
         raise SdistError(f"Failed opening zip archive {archive_path}: {exc}") from exc
 
-    with zf:
-        infos = zf.infolist()
+    with zf_cm as zf:
+        try:
+            infos = zf.infolist()
+        except _ARCHIVE_READ_ERRORS as exc:
+            raise SdistError(
+                f"Corrupt zip central directory in {archive_path.name}: {exc}"
+            ) from exc
+
         if len(infos) > max_files:
             raise SdistError(
                 f"Zip archive contains {len(infos)} entries, exceeding limit ({max_files})."
             )
 
-        raw_records: list[tuple[zipfile.ZipInfo, str, bool, str | None]] = []
+        raw_records: list[tuple[zipfile.ZipInfo, str, str, str | None]] = []
         raw_paths_for_prefix: list[str] = []
         for info in infos:
             mode = (info.external_attr >> 16) & 0o170000
@@ -487,36 +630,67 @@ def _extract_zip_safe(
             is_sym = mode == stat.S_IFLNK
             sym_target: str | None = None
             if is_sym:
-                if info.file_size > 4096:
-                    raise SdistError(f"Excessive zip symlink target size: {info.filename!r}")
-                sym_target = zf.read(info).decode("utf-8", errors="strict")
-            raw_records.append((info, norm, info.is_dir(), sym_target))
+                if info.file_size > MAX_SYMLINK_TARGET_BYTES:
+                    raise SdistError(
+                        f"Excessive zip symlink target size: {info.filename!r}"
+                    )
+                try:
+                    with zf.open(info, "r") as sf:
+                        raw_sym = sf.read(MAX_SYMLINK_TARGET_BYTES + 1)
+                except _ARCHIVE_READ_ERRORS as exc:
+                    raise SdistError(
+                        f"Corrupt zip symlink entry {info.filename!r}: {exc}"
+                    ) from exc
+                if len(raw_sym) > MAX_SYMLINK_TARGET_BYTES:
+                    raise SdistError(
+                        f"Zip symlink target payload exceeds actual limit ({MAX_SYMLINK_TARGET_BYTES} bytes): {info.filename!r}"
+                    )
+                try:
+                    sym_target = raw_sym.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise SdistError(
+                        f"Invalid UTF-8 symlink target in zip archive {info.filename!r}: {exc}"
+                    ) from exc
+
+            kind = "dir" if info.is_dir() else ("symlink" if sym_target is not None else "file")
+            raw_records.append((info, norm, kind, sym_target))
             raw_paths_for_prefix.append(norm)
 
         stripped_prefix = _detect_single_top_prefix(raw_paths_for_prefix)
-        planned: list[tuple[zipfile.ZipInfo, str, str | None]] = []
-        seen_paths: dict[str, str] = {}
+
+        dirs_plan: list[str] = []
+        files_plan: list[tuple[zipfile.ZipInfo, str]] = []
+        symlinks_plan: list[tuple[str, str]] = []
+
+        explicit_kinds: dict[str, str] = {}
+        implicit_dirs: set[str] = set()
         symlinks: dict[str, str] = {}
         declared_total = 0
 
-        for info, norm, is_dir, sym_target in raw_records:
+        for info, norm, kind, sym_target in raw_records:
             rel = _strip_prefix(norm, stripped_prefix)
             if rel is None:
                 continue
-            kind = "dir" if is_dir else ("symlink" if sym_target is not None else "file")
-            if rel in seen_paths:
+
+            if rel in explicit_kinds:
                 raise SdistError(
                     f"Duplicate or conflicting zip entry for '{rel}' "
-                    f"({seen_paths[rel]} vs {kind})"
+                    f"({explicit_kinds[rel]} vs {kind})"
                 )
-            seen_paths[rel] = kind
-            _check_ancestor_not_symlink(rel, symlinks)
+            explicit_kinds[rel] = kind
 
-            if sym_target is not None:
-                target_rel = _validate_symlink_target(rel, sym_target)
-                symlinks[rel] = target_rel
-            elif not is_dir:
-                if info.file_size > max_member_bytes:
+            parts = rel.split("/")
+            for idx in range(1, len(parts)):
+                implicit_dirs.add("/".join(parts[:idx]))
+
+            if kind == "dir":
+                dirs_plan.append(rel)
+            elif kind == "symlink":
+                assert sym_target is not None
+                symlinks[rel] = _validate_symlink_target_syntax(rel, sym_target)
+                symlinks_plan.append((rel, sym_target))
+            else:
+                if info.file_size < 0 or info.file_size > max_member_bytes:
                     raise SdistError(
                         f"Zip member '{rel}' size ({info.file_size}) exceeds limit ({max_member_bytes})."
                     )
@@ -525,41 +699,44 @@ def _extract_zip_safe(
                     raise SdistError(
                         f"Zip total size ({declared_total}) exceeds limit ({max_total_bytes})."
                     )
-            planned.append((info, rel, sym_target))
+                files_plan.append((info, rel))
 
-        _check_symlink_chains(symlinks)
+        _validate_archive_graph(explicit_kinds, implicit_dirs, symlinks, [])
 
         dest_root = dest_dir.resolve()
         total_written = 0
         file_count = 0
 
-        for info, rel, sym_target in planned:
-            dst = dest_dir / rel
-            if info.is_dir():
-                dst.mkdir(parents=True, exist_ok=True)
-                os.chmod(dst, 0o755)
-                continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            resolved_parent = dst.parent.resolve()
-            if not resolved_parent.is_relative_to(dest_root):
+        # Extract in strict order: dirs -> regular files -> symlinks
+        for rel in sorted(dirs_plan):
+            _ensure_dir_nofollow(dest_root / rel, dest_root)
+
+        for info, rel in files_plan:
+            dst = dest_root / rel
+            _ensure_dir_nofollow(dst.parent, dest_root)
+            try:
+                src_fh_cm = zf.open(info, "r")
+            except _ARCHIVE_READ_ERRORS as exc:
                 raise SdistError(
-                    f"Resolved extraction parent escaped destination root: {rel}"
+                    f"Corrupt zip entry '{rel}': {exc}"
+                ) from exc
+            with src_fh_cm as src_fh:
+                written = _stream_copy_bounded(
+                    src_fh,
+                    dst,
+                    max_member_bytes=max_member_bytes,
+                    remaining_total=max_total_bytes - total_written,
                 )
-            if sym_target is not None:
-                os.symlink(sym_target, dst)
-            else:
-                with zf.open(info, "r") as src_fh:
-                    written = _stream_copy_bounded(
-                        src_fh,
-                        dst,
-                        max_member_bytes=max_member_bytes,
-                        remaining_total=max_total_bytes - total_written,
-                    )
-                total_written += written
-                file_count += 1
-                unix_mode = (info.external_attr >> 16) & 0o777
-                perm = 0o755 if (unix_mode & 0o111) else 0o644
-                os.chmod(dst, perm)
+            total_written += written
+            file_count += 1
+            unix_mode = (info.external_attr >> 16) & 0o777
+            perm = 0o755 if (unix_mode & 0o111) else 0o644
+            os.chmod(dst, perm)
+
+        for rel, sym_target in symlinks_plan:
+            dst = dest_root / rel
+            _ensure_dir_nofollow(dst.parent, dest_root)
+            os.symlink(sym_target, dst)
 
     return SafeSdistExtractionResult(
         archive_path=archive_path,
@@ -590,7 +767,11 @@ def extract_sdist_safe(
 
     name_lower = archive_path.name.lower()
     try:
-        if name_lower.endswith(".zip") or zipfile.is_zipfile(archive_path):
+        try:
+            is_zip = name_lower.endswith(".zip") or zipfile.is_zipfile(archive_path)
+        except OSError as exc:
+            raise SdistError(f"Failed reading source archive {archive_path}: {exc}") from exc
+        if is_zip:
             return _extract_zip_safe(
                 archive_path,
                 dest_dir,

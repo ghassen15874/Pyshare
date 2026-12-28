@@ -191,6 +191,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--control-fd", type=int, required=True)
     args = parser.parse_args(argv)
 
+    # Clear FD inheritance immediately so backend-spawned child processes cannot retain
+    # or write to PyShare's request or control descriptors.
+    for fd in (args.request_fd, args.control_fd):
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
+
     try:
         with os.fdopen(args.request_fd, "rb") as rf:
             raw_req = rf.read()
@@ -209,6 +217,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         _write_control_response(args.control_fd, response)
     except Exception:
+        try:
+            os.close(args.control_fd)
+        except OSError:
+            pass
         return 2
     return exit_code
 

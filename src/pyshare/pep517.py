@@ -185,81 +185,129 @@ def run_pep517_hook(
 
     proc: subprocess.Popen[str] | None = None
     ctrl_thread = threading.Thread(target=_drain_ctrl, daemon=True)
+    ctrl_thread_started = False
+    req_w_closed = False
     stdout_text = ""
     stderr_text = ""
+    write_error: OSError | None = None
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(src_resolved),
-            env=sub_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            pass_fds=(req_r, ctrl_w),
-            start_new_session=True,
-        )
-    except OSError as exc:
-        for fd in (req_r, req_w, ctrl_r, ctrl_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        raise BuildBackendError(
-            f"Failed starting PEP 517 worker with '{python_executable}': {exc}",
-            hook=hook,
-        ) from exc
-
-    # Close child-owned endpoints in parent before starting control reader
-    for fd in (req_r, ctrl_w):
+    def _safe_close(fd: int) -> None:
         try:
             os.close(fd)
         except OSError:
             pass
 
-    ctrl_thread.start()
-
     try:
-        view = memoryview(req_bytes)
-        written_total = 0
-        while written_total < len(view):
-            n = os.write(req_w, view[written_total:])
-            written_total += n
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(src_resolved),
+                env=sub_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                pass_fds=(req_r, ctrl_w),
+                start_new_session=True,
+            )
+        except OSError as exc:
+            for fd in (req_r, req_w, ctrl_r, ctrl_w):
+                _safe_close(fd)
+            raise BuildBackendError(
+                f"Failed starting PEP 517 worker with '{python_executable}': {exc}",
+                hook=hook,
+            ) from exc
+
+        # Close child-owned endpoints in parent before starting control reader
+        _safe_close(req_r)
+        _safe_close(ctrl_w)
+
+        ctrl_thread.start()
+        ctrl_thread_started = True
+
+        try:
+            view = memoryview(req_bytes)
+            written_total = 0
+            while written_total < len(view):
+                n = os.write(req_w, view[written_total:])
+                written_total += n
+        except BrokenPipeError as exc:
+            write_error = exc
+        except OSError as exc:
+            write_error = exc
+        finally:
+            _safe_close(req_w)
+            req_w_closed = True
+
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.kill()
+            out_after, err_after = proc.communicate()
+            ctrl_thread.join(timeout=2.0)
+            raise BuildTimeoutError(
+                f"PEP 517 hook '{hook}' timed out after {timeout}s for backend '{build_backend}'.",
+                hook=hook,
+                timeout_seconds=timeout,
+                stdout=(
+                    out_after
+                    or (
+                        exc.stdout.decode("utf-8", errors="replace")
+                        if isinstance(exc.stdout, bytes)
+                        else (exc.stdout or "")
+                    )
+                ),
+                stderr=(
+                    err_after
+                    or (
+                        exc.stderr.decode("utf-8", errors="replace")
+                        if isinstance(exc.stderr, bytes)
+                        else (exc.stderr or "")
+                    )
+                ),
+            ) from exc
+
+        ctrl_thread.join(timeout=5.0)
     finally:
-        try:
-            os.close(req_w)
-        except OSError:
-            pass
+        if not req_w_closed:
+            _safe_close(req_w)
+        if not ctrl_thread_started:
+            _safe_close(ctrl_r)
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        if ctrl_thread_started and ctrl_thread.is_alive():
+            ctrl_thread.join(timeout=1.0)
 
-    try:
-        stdout_text, stderr_text = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            proc.kill()
-        out_after, err_after = proc.communicate()
-        ctrl_thread.join(timeout=2.0)
-        raise BuildTimeoutError(
-            f"PEP 517 hook '{hook}' timed out after {timeout}s for backend '{build_backend}'.",
-            hook=hook,
-            timeout_seconds=timeout,
-            stdout=(out_after or (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))),
-            stderr=(err_after or (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))),
-        ) from exc
-
-    ctrl_thread.join(timeout=5.0)
     raw_ctrl = b"".join(ctrl_chunks).decode("utf-8", errors="replace").strip()
 
     if not raw_ctrl:
+        early_hint = (
+            f" (request pipe write failed: {type(write_error).__name__})"
+            if write_error is not None
+            else ""
+        )
         raise BuildBackendError(
-            f"PEP 517 backend '{build_backend}' exited with code {proc.returncode} without returning control response for hook '{hook}'.",
+            f"PEP 517 backend '{build_backend}' exited with code {proc.returncode} "
+            f"without returning control response for hook '{hook}'{early_hint}.",
             hook=hook,
+            error_type=type(write_error).__name__ if write_error is not None else "WorkerExitError",
             returncode=proc.returncode,
             stdout=stdout_text,
             stderr=stderr_text,

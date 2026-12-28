@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from pyshare.config import (
 )
 from pyshare.db import RegistryDB, StorePackageRecord
 from pyshare.env import inspect_python_env, remove_venv
-from pyshare.exceptions import RecoveryError
+from pyshare.exceptions import LockTimeoutError, RecoveryError
 from pyshare.locks import LockManager, get_boot_id, get_proc_starttime, is_pid_alive
 from pyshare.wheel import compute_sha256, make_writable_recursive
 
@@ -248,28 +249,117 @@ def _harden_entry_dir(entry_dir: Path, meta: dict[str, Any]) -> None:
     os.chmod(entry_dir, 0o555)
 
 
+_TMP_ORPHAN_PREFIXES = (
+    "stage-",
+    "adopt-",
+    "dl-",
+    "wheelbuild-",
+    "gc-trash-",
+    "build-src-",
+    "build-env-",
+    "build-out-",
+    "build-home-",
+    "build-meta-",
+)
+
+
+def _entry_is_owned_by_live_process(entry: dict[str, Any]) -> bool:
+    if entry.get("kind") == "corrupt":
+        return False
+    pid = entry.get("pid", -1)
+    return (
+        isinstance(pid, int)
+        and pid > 0
+        and pid != os.getpid()
+        and is_pid_alive(
+            pid,
+            expected_starttime=entry.get("proc_starttime"),
+            expected_boot_id=entry.get("boot_id"),
+        )
+    )
+
+
+def _collect_live_tmp_paths(entries: list[dict[str, Any]]) -> set[str]:
+    live_paths: set[str] = set()
+    for entry in entries:
+        data = entry.get("data", {})
+        for k in ("stage_dir", "download_dir", "trash_path"):
+            val = data.get(k)
+            if isinstance(val, str) and val:
+                live_paths.add(str(Path(val).resolve()))
+        owned_dirs = data.get("owned_dirs")
+        if isinstance(owned_dirs, list):
+            for val in owned_dirs:
+                if isinstance(val, str) and val:
+                    live_paths.add(str(Path(val).resolve()))
+    return live_paths
+
+
+def _has_recoverable_work(
+    config: PyShareConfig,
+    journal: TransactionJournal,
+    locks: LockManager,
+) -> bool:
+    """Lock-free check returning True only if stale journals, stale locks, or tmp orphans exist.
+
+    Snapshot `tmp_dir` entries BEFORE reading `journal.list_entries()` so live tasks
+    that persist their journal before creating staging directories are always recognized.
+    """
+    tmp_items = (
+        [p for p in config.tmp_dir.iterdir() if p.name.startswith(_TMP_ORPHAN_PREFIXES)]
+        if config.tmp_dir.is_dir()
+        else []
+    )
+    entries = journal.list_entries()
+    for entry in entries:
+        if not _entry_is_owned_by_live_process(entry):
+            return True
+
+    live_paths = _collect_live_tmp_paths(entries)
+    for item in tmp_items:
+        try:
+            resolved = str(item.resolve())
+        except OSError:
+            return True
+        if resolved not in live_paths:
+            return True
+
+    if any(st.is_stale for st in locks.inspect_locks()):
+        return True
+    return False
+
+
 def recover_pending_transactions(
     config: PyShareConfig,
     db: RegistryDB,
     *,
     force: bool = False,
     acquire_lock: bool = True,
+    wait_for_lock: bool = True,
 ) -> RecoveryReport:
     """Recover any crashed/interrupted transactions idempotently."""
     config.ensure_dirs()
     journal = TransactionJournal(config)
     locks = LockManager(config)
 
-    # Fast path: skip locking when there are no journal files, stale locks, or tmp debris
+    # Fast path: skip locking when only live transactions (or no debris) exist
     has_journals = any(config.journal_dir.iterdir())
     has_tmp = any(config.tmp_dir.iterdir())
     has_lock_meta = any(config.locks_dir.glob("*.meta.json"))
     if not has_journals and not has_tmp and not has_lock_meta:
         return RecoveryReport(actions=[], stale_locks_cleared=[], errors=[])
 
+    if not force and not _has_recoverable_work(config, journal, locks):
+        return RecoveryReport(actions=[], stale_locks_cleared=[], errors=[])
+
     if acquire_lock:
-        with locks.gc_exclusive(operation="recover"):
-            return _recover_locked(config, db, journal, locks, force=force)
+        try:
+            with locks.gc_exclusive(operation="recover", blocking=wait_for_lock):
+                return _recover_locked(config, db, journal, locks, force=force)
+        except LockTimeoutError:
+            if not wait_for_lock:
+                return RecoveryReport(actions=[], stale_locks_cleared=[], errors=[])
+            raise
     return _recover_locked(config, db, journal, locks, force=force)
 
 
@@ -356,37 +446,13 @@ def _recover_locked(
             errors.append(f"Failed recovering {tx_id} ({kind}): {exc}")
 
     # Clean orphaned staging / download / trash / build dirs not belonging to live journals
-    live_paths = set()
-    for entry in journal.list_entries():
-        data = entry.get("data", {})
-        for k in ("stage_dir", "download_dir", "trash_path"):
-            val = data.get(k)
-            if isinstance(val, str) and val:
-                live_paths.add(str(Path(val).resolve()))
-        owned_dirs = data.get("owned_dirs")
-        if isinstance(owned_dirs, list):
-            for val in owned_dirs:
-                if isinstance(val, str) and val:
-                    live_paths.add(str(Path(val).resolve()))
+    live_paths = _collect_live_tmp_paths(journal.list_entries())
 
     if config.tmp_dir.is_dir():
         for tmp_item in list(config.tmp_dir.iterdir()):
             if str(tmp_item.resolve()) in live_paths:
                 continue
-            if tmp_item.name.startswith(
-                (
-                    "stage-",
-                    "adopt-",
-                    "dl-",
-                    "wheelbuild-",
-                    "gc-trash-",
-                    "build-src-",
-                    "build-env-",
-                    "build-out-",
-                    "build-home-",
-                    "build-meta-",
-                )
-            ):
+            if tmp_item.name.startswith(_TMP_ORPHAN_PREFIXES):
                 if tmp_item.is_dir():
                     make_writable_recursive(tmp_item)
                     shutil.rmtree(tmp_item, ignore_errors=True)
@@ -938,6 +1004,101 @@ _BUILD_OWNED_DIR_PREFIXES = (
 )
 
 
+def _open_dir_nofollow(path: Path) -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return os.open(path, flags)
+
+
+def remove_owned_build_path(
+    tmp_dir: Path,
+    candidate: Path,
+    *,
+    ignore_errors: bool = False,
+) -> tuple[bool, bool]:
+    """Safely delete a task-owned `build-*` path inside `tmp_dir` without following external symlinks.
+
+    Returns (removed_or_absent, is_owned). If `is_owned` is False, nothing on disk is touched.
+    """
+    if "\x00" in str(candidate) or ".." in candidate.parts:
+        return False, False
+    name = candidate.name
+    if not name.startswith(_BUILD_OWNED_DIR_PREFIXES):
+        return False, False
+
+    tmp_root = tmp_dir.resolve()
+    try:
+        parent_resolved = candidate.parent.resolve()
+    except OSError:
+        return False, False
+
+    if parent_resolved != tmp_root and not parent_resolved.is_relative_to(tmp_root):
+        return False, False
+
+    parent_fd: int | None = None
+    try:
+        parent_fd = _open_dir_nofollow(parent_resolved)
+    except OSError:
+        # Parent directory may not exist (already cleaned)
+        if not candidate.parent.exists():
+            return True, True
+        if ignore_errors:
+            return False, True
+        raise
+
+    try:
+        try:
+            st = os.lstat(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return True, True
+
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+            os.unlink(name, dir_fd=parent_fd)
+            return True, True
+
+        if stat.S_ISDIR(st.st_mode):
+            verified_target = parent_resolved / name
+            # Atomically confirm non-symlink directory and make root writable via O_NOFOLLOW fd
+            dir_fd = os.open(
+                name,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=parent_fd,
+            )
+            try:
+                os.fchmod(dir_fd, 0o700)
+            finally:
+                os.close(dir_fd)
+
+            make_writable_recursive(verified_target)
+            for cur_root, dirs, _files in os.walk(verified_target, topdown=True):
+                for dname in dirs:
+                    dp = Path(cur_root) / dname
+                    if not dp.is_symlink():
+                        try:
+                            os.chmod(dp, 0o700)
+                        except OSError:
+                            pass
+            make_writable_recursive(verified_target)
+            shutil.rmtree(verified_target, ignore_errors=ignore_errors)
+            removed = not verified_target.exists() and not verified_target.is_symlink()
+            return removed, True
+
+        os.unlink(name, dir_fd=parent_fd)
+        return True, True
+    except OSError:
+        if ignore_errors:
+            return False, True
+        raise
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 def _recover_package_build(
     config: PyShareConfig,
     db: RegistryDB,
@@ -948,7 +1109,6 @@ def _recover_package_build(
     tx_id = entry["tx_id"]
     phase = entry["phase"]
     data = entry["data"]
-    tmp_root = config.tmp_dir.resolve()
 
     cleaned: list[str] = []
     skipped_unowned: list[str] = []
@@ -958,23 +1118,13 @@ def _recover_package_build(
             if not isinstance(raw_dir, str) or not raw_dir:
                 continue
             candidate = Path(raw_dir)
-            try:
-                resolved = candidate.resolve()
-            except OSError:
-                continue
-            if (
-                resolved == tmp_root
-                or not resolved.is_relative_to(tmp_root)
-                or not resolved.name.startswith(_BUILD_OWNED_DIR_PREFIXES)
-            ):
+            existed_before = candidate.is_symlink() or candidate.exists()
+            removed, is_owned = remove_owned_build_path(
+                config.tmp_dir, candidate, ignore_errors=True
+            )
+            if not is_owned:
                 skipped_unowned.append(str(candidate))
-                continue
-            if candidate.is_symlink():
-                candidate.unlink()
-                cleaned.append(candidate.name)
-            elif candidate.exists():
-                make_writable_recursive(candidate)
-                shutil.rmtree(candidate, ignore_errors=True)
+            elif existed_before and removed:
                 cleaned.append(candidate.name)
 
     journal.commit_and_remove(entry)

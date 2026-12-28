@@ -176,6 +176,7 @@ class LockManager:
         exclusive: bool = True,
         operation: str = "",
         timeout: float | None = None,
+        blocking: bool = True,
     ) -> Iterator[Path]:
         """Acquire a process-safe flock, enforcing strict lock ordering and reentrancy."""
         stack = _held_stack()
@@ -218,7 +219,7 @@ class LockManager:
                 except OSError as exc:
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                         raise
-                    if time.monotonic() >= deadline:
+                    if not blocking or time.monotonic() >= deadline:
                         holder = self._read_meta(meta_path)
                         holder_desc = (
                             f" (held by pid={holder.get('pid')} op={holder.get('operation')!r})"
@@ -226,7 +227,7 @@ class LockManager:
                             else ""
                         )
                         raise LockTimeoutError(
-                            f"Timed out after {effective_timeout:.2f}s waiting for "
+                            f"{'Lock busy' if not blocking else f'Timed out after {effective_timeout:.2f}s waiting'} for "
                             f"{req_mode} lock '{lock_name}'{holder_desc}"
                         ) from exc
                     time.sleep(delay)
@@ -256,8 +257,19 @@ class LockManager:
             yield p
 
     @contextmanager
-    def gc_exclusive(self, operation: str = "gc", timeout: float | None = None) -> Iterator[Path]:
-        with self.acquire("gc", exclusive=True, operation=operation, timeout=timeout) as p:
+    def gc_exclusive(
+        self,
+        operation: str = "gc",
+        timeout: float | None = None,
+        blocking: bool = True,
+    ) -> Iterator[Path]:
+        with self.acquire(
+            "gc",
+            exclusive=True,
+            operation=operation,
+            timeout=timeout,
+            blocking=blocking,
+        ) as p:
             yield p
 
     @contextmanager
