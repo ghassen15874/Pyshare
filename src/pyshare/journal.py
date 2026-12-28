@@ -348,12 +348,14 @@ def _recover_locked(
                 actions.append(_recover_project_remove(config, db, journal, entry))
             elif kind == "python_switch":
                 actions.append(_recover_python_switch(config, db, journal, entry))
+            elif kind == "package_build":
+                actions.append(_recover_package_build(config, db, journal, entry))
             else:
                 errors.append(f"Unknown journal kind '{kind}' in {tx_id}")
         except Exception as exc:
             errors.append(f"Failed recovering {tx_id} ({kind}): {exc}")
 
-    # Clean orphaned staging / download / trash dirs not belonging to live journals
+    # Clean orphaned staging / download / trash / build dirs not belonging to live journals
     live_paths = set()
     for entry in journal.list_entries():
         data = entry.get("data", {})
@@ -361,12 +363,30 @@ def _recover_locked(
             val = data.get(k)
             if isinstance(val, str) and val:
                 live_paths.add(str(Path(val).resolve()))
+        owned_dirs = data.get("owned_dirs")
+        if isinstance(owned_dirs, list):
+            for val in owned_dirs:
+                if isinstance(val, str) and val:
+                    live_paths.add(str(Path(val).resolve()))
 
     if config.tmp_dir.is_dir():
         for tmp_item in list(config.tmp_dir.iterdir()):
             if str(tmp_item.resolve()) in live_paths:
                 continue
-            if tmp_item.name.startswith(("stage-", "adopt-", "dl-", "wheelbuild-", "gc-trash-")):
+            if tmp_item.name.startswith(
+                (
+                    "stage-",
+                    "adopt-",
+                    "dl-",
+                    "wheelbuild-",
+                    "gc-trash-",
+                    "build-src-",
+                    "build-env-",
+                    "build-out-",
+                    "build-home-",
+                    "build-meta-",
+                )
+            ):
                 if tmp_item.is_dir():
                     make_writable_recursive(tmp_item)
                     shutil.rmtree(tmp_item, ignore_errors=True)
@@ -906,4 +926,67 @@ def _recover_python_switch(
             f"Rolled back uncommitted Python switch for '{project_name}' at phase '{phase}', "
             "preserving prior environment"
         ),
+    )
+
+
+_BUILD_OWNED_DIR_PREFIXES = (
+    "build-src-",
+    "build-env-",
+    "build-out-",
+    "build-home-",
+    "build-meta-",
+)
+
+
+def _recover_package_build(
+    config: PyShareConfig,
+    db: RegistryDB,
+    journal: TransactionJournal,
+    entry: dict[str, Any],
+) -> RecoveryAction:
+    """Clean up task-owned staging directories of an interrupted package_build transaction."""
+    tx_id = entry["tx_id"]
+    phase = entry["phase"]
+    data = entry["data"]
+    tmp_root = config.tmp_dir.resolve()
+
+    cleaned: list[str] = []
+    skipped_unowned: list[str] = []
+    raw_owned = data.get("owned_dirs", [])
+    if isinstance(raw_owned, list):
+        for raw_dir in raw_owned:
+            if not isinstance(raw_dir, str) or not raw_dir:
+                continue
+            candidate = Path(raw_dir)
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if (
+                resolved == tmp_root
+                or not resolved.is_relative_to(tmp_root)
+                or not resolved.name.startswith(_BUILD_OWNED_DIR_PREFIXES)
+            ):
+                skipped_unowned.append(str(candidate))
+                continue
+            if candidate.is_symlink():
+                candidate.unlink()
+                cleaned.append(candidate.name)
+            elif candidate.exists():
+                make_writable_recursive(candidate)
+                shutil.rmtree(candidate, ignore_errors=True)
+                cleaned.append(candidate.name)
+
+    journal.commit_and_remove(entry)
+    detail = (
+        f"Cleaned interrupted package_build at phase '{phase}': "
+        + (", ".join(cleaned) if cleaned else "no remaining build dirs")
+    )
+    if skipped_unowned:
+        detail += f" (preserved non-task paths: {', '.join(skipped_unowned)})"
+    return RecoveryAction(
+        tx_id=tx_id,
+        kind="package_build",
+        outcome="rolled_back",
+        detail=detail,
     )
