@@ -20,6 +20,11 @@ from pyshare.exceptions import CompatibilityError, RecoveryError
 from pyshare.integrity import check_integrity
 from pyshare.journal import recover_pending_transactions
 from pyshare.project import ProjectManager
+from tests.conftest import (
+    find_alternate_base_interpreter,
+    native_cp_tag_for,
+    resolve_base_interpreter,
+)
 
 
 def _mk_wheel(
@@ -53,18 +58,23 @@ def test_p311_crash_immediately_after_sqlite_commit_rolls_forward_idempotently(
     config: PyShareConfig,
 ) -> None:
     """Crash after SQLite commit but before journal advances to committed_db MUST roll forward."""
-    py313 = Path("/home/kali/.local/bin/python3.13")
-    if not py313.is_file():
-        pytest.fail("Expected /home/kali/.local/bin/python3.13 missing on host")
+    base_py = resolve_base_interpreter()
+    base_info = probe_interpreter(base_py)
+    alt_py = find_alternate_base_interpreter(base_info.major_minor)
+    alt_info = probe_interpreter(alt_py)
+    cur_tag = native_cp_tag_for(base_info)
+    alt_tag = native_cp_tag_for(alt_info)
+    alt_cp = f"cp{alt_info.major_minor.replace('.', '')}"
+    alt_ver_tuple = tuple(int(x) for x in alt_info.major_minor.split("."))
 
     monkeypatch.chdir(tmp_path)
     wh = tmp_path / "wh"
-    _mk_wheel(wh, "native-mod", "1.0.0", tag="cp314-cp314-manylinux_2_28_x86_64")
-    _mk_wheel(wh, "native-mod", "1.0.0", tag="cp313-cp313-manylinux_2_28_x86_64")
+    _mk_wheel(wh, "native-mod", "1.0.0", tag=cur_tag)
+    _mk_wheel(wh, "native-mod", "1.0.0", tag=alt_tag)
 
     mgr = ProjectManager(config)
-    mgr.store.ingest_wheel(wh / "native_mod-1.0.0-cp313-cp313-manylinux_2_28_x86_64.whl")
-    proj = mgr.create_project("crash-post-db", python=sys.executable)
+    mgr.store.ingest_wheel(wh / f"native_mod-1.0.0-{alt_tag}.whl")
+    proj = mgr.create_project("crash-post-db", python=str(base_py))
     mgr.install(proj, ["native-mod==1.0.0"], find_links=[str(wh)], no_index=True)
 
     # Simulate hard crash immediately after apply_python_switch_atomic commits SQLite,
@@ -81,7 +91,7 @@ def test_p311_crash_immediately_after_sqlite_commit_rolls_forward_idempotently(
 
     monkeypatch.setattr(mgr.journal, "advance", crash_before_committed_journal)
     with pytest.raises(SimulatedKillAfterDbCommit):
-        mgr.switch_project_python(proj, "3.13", pin=True)
+        mgr.switch_project_python(proj, str(alt_py), pin=True)
     monkeypatch.setattr(mgr.journal, "advance", orig_advance)
 
     # Simulate process restart: open fresh DB & verify stale-PID recovery reconciles cleanly
@@ -106,19 +116,19 @@ def test_p311_crash_immediately_after_sqlite_commit_rolls_forward_idempotently(
     assert rep2.ok
     assert rep2.actions == []
 
-    # DB, filesystem, manifest, lockfile, .python-version, and runtime import all agree on 3.13!
+    # DB, filesystem, manifest, lockfile, .python-version, and runtime import all agree on target version!
     reconciled = fresh_db.get_project("crash-post-db")
-    assert reconciled.python_version.startswith("3.13")
+    assert reconciled.python_version.startswith(alt_info.major_minor)
     assert not list(Path(reconciled.env_path).parent.glob(".switch-bak-*"))
     assert not list(Path(reconciled.env_path).parent.glob(".switch-new-*"))
-    assert (Path(reconciled.project_dir) / PYTHON_VERSION_FILENAME).read_text(encoding="utf-8").strip() == "3.13"
+    assert (Path(reconciled.project_dir) / PYTHON_VERSION_FILENAME).read_text(encoding="utf-8").strip() == str(alt_py)
     manifest = json.loads((Path(reconciled.project_dir) / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    assert manifest["python_version"].startswith("3.13")
+    assert manifest["python_version"].startswith(alt_info.major_minor)
     imp = subprocess.check_output(
         [reconciled.python_executable, "-c", "import sys, native_mod; print(sys.version_info[:2], native_mod.TAG)"],
         text=True,
     )
-    assert "(3, 13)" in imp and "cp313" in imp
+    assert str(alt_ver_tuple) in imp and alt_cp in imp
     assert check_integrity(config, fresh_db, project_name="crash-post-db").ok
 
 
@@ -128,18 +138,23 @@ def test_p311_crash_before_db_commit_preserves_packages_and_old_env(
     config: PyShareConfig,
 ) -> None:
     """Crash before SQLite commit (even with dual-ABI packages) rolls back both DB and venv cleanly."""
-    py313 = Path("/home/kali/.local/bin/python3.13")
-    if not py313.is_file():
-        pytest.fail("Expected /home/kali/.local/bin/python3.13 missing on host")
+    base_py = resolve_base_interpreter()
+    base_info = probe_interpreter(base_py)
+    alt_py = find_alternate_base_interpreter(base_info.major_minor)
+    alt_info = probe_interpreter(alt_py)
+    cur_tag = native_cp_tag_for(base_info)
+    alt_tag = native_cp_tag_for(alt_info)
+    cur_cp = f"cp{base_info.major_minor.replace('.', '')}"
+    cur_ver_tuple = tuple(int(x) for x in base_info.major_minor.split("."))
 
     monkeypatch.chdir(tmp_path)
     wh = tmp_path / "wh"
-    _mk_wheel(wh, "dual-abi", "1.0.0", tag="cp314-cp314-manylinux_2_28_x86_64")
-    _mk_wheel(wh, "dual-abi", "1.0.0", tag="cp313-cp313-manylinux_2_28_x86_64")
+    _mk_wheel(wh, "dual-abi", "1.0.0", tag=cur_tag)
+    _mk_wheel(wh, "dual-abi", "1.0.0", tag=alt_tag)
 
     mgr = ProjectManager(config)
-    mgr.store.ingest_wheel(wh / "dual_abi-1.0.0-cp313-cp313-manylinux_2_28_x86_64.whl")
-    proj = mgr.create_project("crash-pre-db", python=sys.executable)
+    mgr.store.ingest_wheel(wh / f"dual_abi-1.0.0-{alt_tag}.whl")
+    proj = mgr.create_project("crash-pre-db", python=str(base_py))
     mgr.install(proj, ["dual-abi==1.0.0"], find_links=[str(wh)], no_index=True)
 
     def boom_atomic(**kwargs):
@@ -147,21 +162,21 @@ def test_p311_crash_before_db_commit_preserves_packages_and_old_env(
 
     monkeypatch.setattr(mgr.db, "apply_python_switch_atomic", boom_atomic)
     with pytest.raises(RuntimeError, match="before SQLite COMMIT"):
-        mgr.switch_project_python(proj, "3.13")
+        mgr.switch_project_python(proj, str(alt_py))
 
     after = mgr.db.get_project("crash-pre-db")
-    assert after.python_version.startswith("3.14")
+    assert after.python_version.startswith(base_info.major_minor)
     links = mgr.db.get_project_packages(after.id)
-    assert len(links) == 1 and "cp314" in links[0].store_package.tag_key
+    assert len(links) == 1 and cur_cp in links[0].store_package.tag_key
     imp = subprocess.check_output(
         [after.python_executable, "-c", "import sys, dual_abi; print(sys.version_info[:2], dual_abi.TAG)"],
         text=True,
     )
-    assert "(3, 14)" in imp and "cp314" in imp
+    assert str(cur_ver_tuple) in imp and cur_cp in imp
     assert check_integrity(config, mgr.db, project_name="crash-pre-db").ok
 
     # Also test process-restart recovery when crash happened at phase='updating_registry' BEFORE DB commit:
-    # swapped bak_env_dir holds 3.14, env_path holds 3.13, transaction_commits has NO marker!
+    # swapped bak_env_dir holds prior base env, env_path holds swapped dir, transaction_commits has NO marker!
     env_p = Path(after.env_path)
     bak_p = env_p.parent / ".switch-bak-pre-db-restart"
     new_p = env_p.parent / ".switch-new-pre-db-restart"
@@ -199,16 +214,15 @@ def test_p311_recovery_edge_cases_swap_missing_backup_and_repeated_recovery(
     config: PyShareConfig,
 ) -> None:
     """Verify recovery across partial swap, committed_db restart, missing backup, and idempotency."""
-    py313 = Path("/home/kali/.local/bin/python3.13")
-    if not py313.is_file():
-        pytest.fail("Expected /home/kali/.local/bin/python3.13 missing on host")
+    base_py = resolve_base_interpreter()
+    base_info = probe_interpreter(base_py)
 
     monkeypatch.chdir(tmp_path)
     wh = tmp_path / "wh"
     _mk_wheel(wh, "edge-sw", "1.0.0")
 
     mgr = ProjectManager(config)
-    proj = mgr.create_project("edge-sw-proj", python=sys.executable)
+    proj = mgr.create_project("edge-sw-proj", python=str(base_py))
     mgr.install(proj, ["edge-sw==1.0.0"], find_links=[str(wh)], no_index=True)
     env_p = Path(proj.env_path)
 
@@ -293,7 +307,7 @@ def test_p311_recovery_edge_cases_swap_missing_backup_and_repeated_recovery(
                     "env_path": str(env_p),
                     "new_env_dir": str(env_p.parent / ".switch-new-gone"),
                     "bak_env_dir": str(bak_p3),
-                    "desired_pin_spec": "3.14",
+                    "desired_pin_spec": base_info.major_minor,
                 },
             }
         ),
@@ -303,7 +317,7 @@ def test_p311_recovery_edge_cases_swap_missing_backup_and_repeated_recovery(
     assert rep3.ok
     assert any(a.tx_id == tx3_id and a.outcome == "rolled_forward" for a in rep3.actions)
     assert env_p.is_dir() and not bak_p3.exists()
-    assert (Path(proj.project_dir) / PYTHON_VERSION_FILENAME).read_text(encoding="utf-8").strip() == "3.14"
+    assert (Path(proj.project_dir) / PYTHON_VERSION_FILENAME).read_text(encoding="utf-8").strip() == base_info.major_minor
     # Second recovery invocation is idempotent
     rep3_again = recover_pending_transactions(config, mgr.db)
     assert rep3_again.ok and rep3_again.actions == []
@@ -352,10 +366,11 @@ def test_p311_rejects_external_symlink_and_copies_virtualenvs(
     config: PyShareConfig,
 ) -> None:
     """Reject symlink and --copies virtualenvs on PATH & explicit flags while preserving base Python."""
+    base_py = resolve_base_interpreter()
     sym_venv = tmp_path / "ext-sym-venv"
     copy_venv = tmp_path / "ext-copy-venv"
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(sym_venv)], check=True)
-    subprocess.run([sys.executable, "-m", "venv", "--without-pip", "--copies", str(copy_venv)], check=True)
+    subprocess.run([str(base_py), "-m", "venv", "--without-pip", str(sym_venv)], check=True)
+    subprocess.run([str(base_py), "-m", "venv", "--without-pip", "--copies", str(copy_venv)], check=True)
 
     sym_py = sym_venv / "bin" / "python"
     copy_py = copy_venv / "bin" / "python"
@@ -368,8 +383,7 @@ def test_p311_rejects_external_symlink_and_copies_virtualenvs(
     pmgr = mgr.python_mgr
 
     # Put BOTH external venvs FIRST on PATH (simulating an activated virtualenv)
-    fake_pyenv_root = tmp_path / "fake_base"
-    base_real = Path(sys.executable).resolve()
+    base_real = base_py.resolve()
     monkeypatch.setenv("PATH", f"{sym_venv / 'bin'}{os.pathsep}{copy_venv / 'bin'}")
 
     found = pmgr.discover_interpreters(persist=True)
@@ -388,6 +402,9 @@ def test_p311_rejects_external_symlink_and_copies_virtualenvs(
         pmgr.inspect_interpreter(copy_py)
     with pytest.raises(CompatibilityError, match="belongs to a virtual environment"):
         mgr.create_project("bad-venv-base", python=str(copy_py))
+    if detect_virtualenv_cfg(sys.executable) is not None:
+        with pytest.raises(CompatibilityError, match="belongs to a virtual environment"):
+            pmgr.inspect_interpreter(sys.executable)
 
     # Explicit .python-version pointing at an external venv executable MUST also be rejected cleanly
     pin_proj = tmp_path / "pinned-venv-proj"
@@ -402,7 +419,7 @@ def test_p311_rejects_external_symlink_and_copies_virtualenvs(
     # No pyvenv.cfg inside pyenv toolchain -> genuine base interpreter preserved
     assert detect_virtualenv_cfg(fake_pyenv_bin / "python") is None
 
-    sys_interp = pmgr.inspect_interpreter(sys.executable, register=True)
+    sys_interp = pmgr.inspect_interpreter(base_py, register=True)
     assert sys_interp.canonical_path == str(base_real)
     py313 = Path("/home/kali/.local/bin/python3.13")
     if py313.is_file():
@@ -425,12 +442,13 @@ def test_p311_missing_staging_and_backup_recovery_matrix(
     config: PyShareConfig,
 ) -> None:
     """Exhaustive matrix for missing/corrupt staging and backup dirs before and after commit."""
+    base_py = resolve_base_interpreter()
     monkeypatch.chdir(tmp_path)
     wh = tmp_path / "wh"
     _mk_wheel(wh, "matrix-lib", "1.0.0")
 
     mgr = ProjectManager(config)
-    proj = mgr.create_project("matrix-proj", python=sys.executable)
+    proj = mgr.create_project("matrix-proj", python=str(base_py))
     mgr.install(proj, ["matrix-lib==1.0.0"], find_links=[str(wh)], no_index=True)
     env_p = Path(proj.env_path)
     links = mgr.db.get_project_packages(proj.id)
@@ -626,3 +644,29 @@ def test_p311_conftest_tmpdir_cleanup_safety(tmp_path: Path, monkeypatch: pytest
         if old_tmpdir is not None:
             os.environ["TMPDIR"] = old_tmpdir
         tempfile.tempdir = old_tf
+
+
+def test_p311_test_base_interpreter_helper_validation(tmp_path: Path) -> None:
+    """Test helper resolves non-virtualenv base Python cleanly even when given symlink/--copies venvs."""
+    running_base = resolve_base_interpreter()
+    running_probe = probe_interpreter(running_base)
+    assert running_probe.is_virtualenv is False
+    assert detect_virtualenv_cfg(running_base) is None
+
+    sym_v = tmp_path / "h-sym"
+    copy_v = tmp_path / "h-copy"
+    subprocess.run([str(running_base), "-m", "venv", "--without-pip", str(sym_v)], check=True)
+    subprocess.run([str(running_base), "-m", "venv", "--without-pip", "--copies", str(copy_v)], check=True)
+
+    resolved_from_sym = resolve_base_interpreter(sym_v / "bin" / "python")
+    resolved_from_copy = resolve_base_interpreter(copy_v / "bin" / "python")
+    assert resolved_from_sym == running_base
+    assert resolved_from_copy == running_base
+
+    alt = find_alternate_base_interpreter(running_probe.major_minor)
+    alt_probe = probe_interpreter(alt)
+    assert alt_probe.major_minor != running_probe.major_minor
+    assert alt_probe.is_virtualenv is False
+    assert native_cp_tag_for(running_probe).startswith(
+        f"cp{running_probe.major_minor.replace('.', '')}-"
+    )

@@ -22,6 +22,11 @@ from pyshare.metadata import PackageMetadata, TargetEnvironment
 from pyshare.project import ProjectManager
 from pyshare.resolver import _resolve_with_pip, resolve_dependencies, resolve_plan
 from pyshare.solver import ResolutionConflictError
+from tests.conftest import (
+    find_base_interpreter_for_minor,
+    native_cp_tag_for,
+    resolve_base_interpreter,
+)
 
 
 def _mk_wheel(
@@ -74,8 +79,13 @@ def test_p21_native_vs_pip_vs_uv_real_pattern_parity(
     wh = tmp_path / "wheelhouse"
 
     # Realistic PyPI graph: cryptography[ssh], selenium[socks->urllib3], typer, backtracking, local +cpu
+    from pyshare.env import probe_interpreter
+
+    base_info = probe_interpreter(resolve_base_interpreter())
+    cur_native_tag = native_cp_tag_for(base_info)
+
     _mk_wheel(wh, "pycparser", "2.22")
-    _mk_wheel(wh, "cffi", "2.0.0", tag="cp314-cp314-manylinux_2_28_x86_64", requires_dist=["pycparser>=2.21"])
+    _mk_wheel(wh, "cffi", "2.0.0", tag=cur_native_tag, requires_dist=["pycparser>=2.21"])
     _mk_wheel(wh, "bcrypt", "5.0.0", tag="cp39-abi3-manylinux_2_34_x86_64")
     _mk_wheel(
         wh,
@@ -99,7 +109,7 @@ def test_p21_native_vs_pip_vs_uv_real_pattern_parity(
     _mk_wheel(wh, "urllib3", "1.26.20", provides_extra=["socks"], requires_dist=["pysocks>=1.5.6; extra == 'socks'"])
     _mk_wheel(wh, "requests", "2.32.3", requires_dist=["urllib3>=1.21.1,<3", "idna>=2.5,<4", "certifi>=2017.4.17"])
     _mk_wheel(wh, "legacy-sdk", "1.0.0", requires_dist=["urllib3<2.0"])
-    _mk_wheel(wh, "torch-sim", "2.5.1+cpu", tag="cp314-cp314-manylinux_2_28_x86_64", requires_dist=["filelock>=4.0"])
+    _mk_wheel(wh, "torch-sim", "2.5.1+cpu", tag=cur_native_tag, requires_dist=["filelock>=4.0"])
     _mk_wheel(wh, "safetensors-sim", "0.8.0", provides_extra=["all", "numpy"], requires_dist=[
         "safetensors-sim[numpy]; extra == 'all'",
         "numpy-sim>=2.0; extra == 'numpy'",
@@ -179,15 +189,19 @@ def test_p21_python_version_and_abi_boundary_across_314_and_313(
     _mk_wheel(wh, "native-ext", "1.0.0", tag="cp313-cp313-manylinux_2_28_x86_64")
     _mk_wheel(wh, "pure-helper", "1.0.0", tag="py3-none-any", requires_dist=["native-ext==1.0.0"])
 
+    py314 = find_base_interpreter_for_minor("3.14")
+    if py314 is None:
+        pytest.fail("Expected system Python 3.14 interpreter missing")
+
     mgr = ProjectManager(config)
-    proj314 = mgr.create_project("p314")  # /usr/bin/python3 -> 3.14.10
+    proj314 = mgr.create_project("p314", python=str(py314))
     with pytest.raises(ResolutionConflictError) as exc314:
         mgr.install(proj314, ["pure-helper==1.0.0"], find_links=[str(wh)], no_index=True)
     assert any(c.reason_kind == "tag_incompatible" and c.package == "native-ext" for c in exc314.value.conflicts)
 
-    py313 = Path("/home/kali/.local/bin/python3.13")
-    if py313.is_file():
-        proj313 = mgr.create_project("p313", python=py313)
+    py313 = find_base_interpreter_for_minor("3.13")
+    if py313 is not None:
+        proj313 = mgr.create_project("p313", python=str(py313))
         res313 = mgr.install(proj313, ["pure-helper==1.0.0"], find_links=[str(wh)], no_index=True)
         assert res313.total_packages == 2
         check_imp = subprocess.run(

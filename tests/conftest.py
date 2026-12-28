@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import sys
+import sysconfig
 import tempfile
 import zipfile
 from pathlib import Path
@@ -13,9 +15,141 @@ from typing import Callable
 import pytest
 
 from pyshare.config import PyShareConfig, get_config
+from pyshare.env import (
+    ProbedInterpreter,
+    detect_virtualenv_cfg,
+    probe_interpreter,
+    resolve_virtualenv_base_candidates,
+)
 
 _MANAGED_TEST_TMP_RUN: Path | None = None
 _CREATED_TMP_PARENT: bool = False
+
+
+def resolve_base_interpreter(candidate: str | Path | None = None) -> Path:
+    """Resolve and validate the non-virtualenv base Python executable behind candidate/sys.executable."""
+    target = Path(candidate) if candidate is not None else Path(sys.executable)
+    target_mm = (
+        f"{sys.version_info.major}.{sys.version_info.minor}"
+        if candidate is None
+        else None
+    )
+
+    candidates: list[Path] = []
+    cfg_path = detect_virtualenv_cfg(target)
+    if cfg_path is not None:
+        candidates.extend(
+            resolve_virtualenv_base_candidates(cfg_path, exe_name=target.name)
+        )
+
+    if candidate is None:
+        base_exe = getattr(sys, "_base_executable", None)
+        if base_exe:
+            candidates.append(Path(base_exe))
+        for bp_raw in (sys.base_prefix, sysconfig.get_config_var("prefix")):
+            if bp_raw:
+                bp = Path(bp_raw)
+                candidates.extend(
+                    [
+                        bp / "bin" / f"python{sys.version_info.major}.{sys.version_info.minor}",
+                        bp / "bin" / "python3",
+                    ]
+                )
+
+    candidates.append(target)
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_file() or not os.access(resolved, os.X_OK):
+            continue
+        seen.add(resolved)
+        if detect_virtualenv_cfg(resolved) is not None:
+            continue
+        probed = probe_interpreter(resolved)
+        if probed.is_virtualenv:
+            continue
+        if target_mm is not None and probed.major_minor != target_mm:
+            continue
+        return Path(probed.canonical_path)
+
+    raise RuntimeError(f"Could not resolve a valid non-virtualenv base Python interpreter from '{target}'")
+
+
+def native_cp_tag_for(probed: ProbedInterpreter) -> str:
+    """Return a concrete CPython manylinux wheel tag compatible with probed interpreter."""
+    cp = f"cp{probed.major_minor.replace('.', '')}"
+    arch = probed.architecture or "x86_64"
+    for tag in probed.supported_tags:
+        if tag.startswith(f"{cp}-{cp}-manylinux_") and tag.endswith(f"_{arch}"):
+            if "2_28" in tag or "2_17" in tag:
+                return tag
+    for tag in probed.supported_tags:
+        if tag.startswith(f"{cp}-{cp}-manylinux_") and tag.endswith(f"_{arch}"):
+            return tag
+    return f"{cp}-{cp}-manylinux_2_28_{arch}"
+
+
+def _host_base_candidates() -> list[Path]:
+    home = Path.home()
+    paths: list[Path] = [
+        Path("/usr/bin/python3.14"),
+        Path("/usr/bin/python3.13"),
+        home / ".local" / "bin" / "python3.13",
+    ]
+    uv_root = home / ".local" / "share" / "uv" / "python"
+    if uv_root.is_dir():
+        for sub in sorted(uv_root.iterdir(), reverse=True):
+            for name in ("python3.14", "python3.13", "python3.12"):
+                p = sub / "bin" / name
+                if p.is_file():
+                    paths.append(p)
+    return paths
+
+
+def find_base_interpreter_for_minor(major_minor: str) -> Path | None:
+    """Locate and validate a host non-virtualenv base interpreter with exact major.minor."""
+    try:
+        cur_base = resolve_base_interpreter()
+        cur_probe = probe_interpreter(cur_base)
+        if cur_probe.major_minor == major_minor:
+            return Path(cur_probe.canonical_path)
+    except Exception:
+        pass
+
+    for cand in _host_base_candidates():
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            continue
+        if detect_virtualenv_cfg(cand) is not None:
+            continue
+        try:
+            probed = probe_interpreter(cand)
+        except Exception:
+            continue
+        if not probed.is_virtualenv and probed.major_minor == major_minor:
+            return Path(probed.canonical_path)
+    return None
+
+
+def find_alternate_base_interpreter(exclude_major_minor: str) -> Path:
+    """Find a validated non-virtualenv host interpreter with a different major.minor version."""
+    for cand in _host_base_candidates():
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            continue
+        if detect_virtualenv_cfg(cand) is not None:
+            continue
+        try:
+            probed = probe_interpreter(cand)
+        except Exception:
+            continue
+        if not probed.is_virtualenv and probed.major_minor != exclude_major_minor:
+            return Path(probed.canonical_path)
+    raise RuntimeError(
+        f"Expected an alternate Python != {exclude_major_minor} on host for multi-version compatibility testing"
+    )
 
 
 def _rmtree_force(root: Path) -> None:
