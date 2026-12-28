@@ -1417,10 +1417,6 @@ class ProjectManager:
                     old_env_path.parent
                     / f".switch-bak-{proj.name}-{uuid.uuid4().hex[:8]}"
                 )
-                new_env_info = create_venv(
-                    new_env_dir, base_python=target_interp.canonical_path
-                )
-
                 desired_pin_spec = (
                     str(spec).strip()
                     if (pin or (project_dir / PYTHON_VERSION_FILENAME).is_file())
@@ -1448,6 +1444,9 @@ class ProjectManager:
                 swapped = False
                 db_committed = False
                 try:
+                    new_env_info = create_venv(
+                        new_env_dir, base_python=target_interp.canonical_path
+                    )
                     new_links: list[tuple[int, bool, str | None, list[str], str]] = []
                     lock_metas: list[PackageMetadata] = []
                     lock_modes: dict[str, str] = {}
@@ -1548,7 +1547,9 @@ class ProjectManager:
                     self.journal.advance(tx, "committed_db")
 
                     if desired_manifest is not None:
-                        _atomic_write_json(manifest_path, desired_manifest)
+                        atomic_write_json_durable(
+                            manifest_path, desired_manifest, mode=0o644
+                        )
                     if (project_dir / LOCKFILE_FILENAME).is_file():
                         write_lockfile_durable(project_dir, desired_lockfile)
                     if desired_pin_spec is not None and project_dir.is_dir():

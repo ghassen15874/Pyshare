@@ -48,8 +48,9 @@ def pytest_configure(config: pytest.Config) -> None:
     tmp_root.mkdir(parents=True, exist_ok=True)
     _CREATED_TMP_PARENT = not existed_before
 
-    run_dir = tmp_root / f"pytest-run-{os.getpid()}"
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(
+        tempfile.mkdtemp(prefix=f"pytest-run-{os.getpid()}-", dir=str(tmp_root))
+    )
     _MANAGED_TEST_TMP_RUN = run_dir
 
     os.environ["TMPDIR"] = str(run_dir)

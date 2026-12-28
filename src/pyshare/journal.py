@@ -764,6 +764,17 @@ def _recover_project_remove(
     )
 
 
+def _is_valid_venv_dir(env_path: Path) -> bool:
+    """Validate that env_path contains an executable, inspectable Python virtual environment."""
+    if not env_path.is_dir():
+        return False
+    try:
+        inspect_python_env(env_path)
+        return True
+    except Exception:
+        return False
+
+
 def _recover_python_switch(
     config: PyShareConfig,
     db: RegistryDB,
@@ -807,23 +818,22 @@ def _recover_python_switch(
     is_committed = committed_in_db or (phase == "committed_db")
 
     if is_committed:
-        if not env_path.is_dir() and new_env_dir.is_dir():
+        env_valid = _is_valid_venv_dir(env_path)
+        if not env_valid and _is_valid_venv_dir(new_env_dir):
+            if env_path.exists():
+                remove_venv(env_path)
             os.replace(new_env_dir, env_path)
             fsync_dir(env_path.parent)
+            env_valid = _is_valid_venv_dir(env_path)
 
-        if not env_path.is_dir():
-            # Never delete bak_env_dir if it is the only remaining environment on disk.
+        if not env_valid:
+            # Never delete bak_env_dir or new_env_dir if active env_path is missing or invalid.
             raise RecoveryError(
-                f"Cannot roll forward python_switch for '{project_name}': active environment '{env_path}' is missing"
+                f"Cannot roll forward python_switch '{tx_id}' for '{project_name}': "
+                f"active environment '{env_path}' is missing or invalid"
             )
 
         if new_env_dir.is_dir():
-            try:
-                inspect_python_env(env_path)
-            except Exception as exc:
-                raise RecoveryError(
-                    f"Cannot discard staged switch environment for '{project_name}': active environment '{env_path}' failed validation ({exc})"
-                ) from exc
             remove_venv(new_env_dir)
             fsync_dir(env_path.parent)
 
@@ -857,21 +867,33 @@ def _recover_python_switch(
             ),
         )
 
-    # SQLite was NOT committed -> roll back filesystem cleanly without ever deleting the only valid env.
+    # SQLite was NOT committed -> roll back filesystem cleanly after proving target env validity.
+    env_valid = _is_valid_venv_dir(env_path)
     if bak_env_dir.is_dir():
+        if not _is_valid_venv_dir(bak_env_dir):
+            # Never replace a valid env_path with an incomplete backup directory.
+            raise RecoveryError(
+                f"Cannot roll back python_switch '{tx_id}' for '{project_name}': "
+                f"backup environment '{bak_env_dir}' failed validation"
+            )
         if env_path.is_dir():
             if new_env_dir.is_dir():
                 remove_venv(new_env_dir)
             os.replace(env_path, new_env_dir)
         os.replace(bak_env_dir, env_path)
         fsync_dir(env_path.parent)
-    elif not env_path.is_dir():
+        if not _is_valid_venv_dir(env_path):
+            raise RecoveryError(
+                f"Cannot confirm restored environment '{env_path}' for '{project_name}'"
+            )
+    elif not env_valid:
         raise RecoveryError(
-            f"Cannot roll back python_switch for '{project_name}': both '{env_path}' and backup '{bak_env_dir}' are missing"
+            f"Cannot roll back python_switch '{tx_id}' for '{project_name}': "
+            f"no provably valid prior environment found ('{env_path}' invalid/missing and backup '{bak_env_dir}' missing)"
         )
 
-    # Discard unused staging directory only after confirming active env_path is in place.
-    if new_env_dir.is_dir() and env_path.is_dir():
+    # Discard unused staging directory only after active env_path is confirmed valid.
+    if new_env_dir.is_dir():
         remove_venv(new_env_dir)
         fsync_dir(env_path.parent)
 

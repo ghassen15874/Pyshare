@@ -417,3 +417,212 @@ def test_p311_tmpdir_configured_under_pyshare_home_tmp() -> None:
     ).expanduser().resolve()
     current_tmp = Path(tempfile.gettempdir()).resolve()
     assert expected_parent == current_tmp.parent or expected_parent in current_tmp.parents
+
+
+def test_p311_missing_staging_and_backup_recovery_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: PyShareConfig,
+) -> None:
+    """Exhaustive matrix for missing/corrupt staging and backup dirs before and after commit."""
+    monkeypatch.chdir(tmp_path)
+    wh = tmp_path / "wh"
+    _mk_wheel(wh, "matrix-lib", "1.0.0")
+
+    mgr = ProjectManager(config)
+    proj = mgr.create_project("matrix-proj", python=sys.executable)
+    mgr.install(proj, ["matrix-lib==1.0.0"], find_links=[str(wh)], no_index=True)
+    env_p = Path(proj.env_path)
+    links = mgr.db.get_project_packages(proj.id)
+    link_tuples = [
+        (pp.store_package_id, pp.is_direct, pp.requested_spec, pp.linked_paths, pp.storage_mode)
+        for pp in links
+    ]
+
+    def _write_switch_journal(tx_id: str, phase: str, new_dir: Path, bak_dir: Path) -> Path:
+        jp = config.journal_dir / f"{tx_id}.json"
+        jp.write_text(
+            json.dumps(
+                {
+                    "tx_id": tx_id,
+                    "kind": "python_switch",
+                    "phase": phase,
+                    "pid": 9999981,
+                    "data": {
+                        "project_id": proj.id,
+                        "project_name": proj.name,
+                        "project_dir": proj.project_dir,
+                        "env_path": str(env_p),
+                        "new_env_dir": str(new_dir),
+                        "bak_env_dir": str(bak_dir),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return jp
+
+    # 1. Missing staging BEFORE commit with valid backup -> restores backup -> env_path
+    bak_1 = env_p.parent / ".switch-bak-m1"
+    os.replace(env_p, bak_1)
+    env_p.mkdir()  # incomplete target dir created mid-swap
+    _write_switch_journal("mtx-1", "swapping_env", env_p.parent / ".switch-new-m1-absent", bak_1)
+    r1 = recover_pending_transactions(config, mgr.db)
+    assert r1.ok and r1.actions[0].outcome == "rolled_back"
+    assert env_p.is_dir() and not bak_1.exists()
+
+    # 2. Missing staging AFTER commit with valid env_path -> cleans backup & rolls forward
+    tx2 = "mtx-2"
+    bak_2 = env_p.parent / ".switch-bak-m2"
+    shutil.copytree(env_p, bak_2, symlinks=True)
+    mgr.db.apply_python_switch_atomic(
+        project_id=proj.id,
+        tx_id=tx2,
+        links=link_tuples,
+        python_version=proj.python_version,
+        python_executable=proj.python_executable,
+        abi_tags=proj.abi_tags,
+    )
+    _write_switch_journal(tx2, "committed_db", env_p.parent / ".switch-new-m2-absent", bak_2)
+    r2 = recover_pending_transactions(config, mgr.db)
+    assert r2.ok and r2.actions[0].outcome == "rolled_forward"
+    assert env_p.is_dir() and not bak_2.exists()
+
+    # 3. Missing backup BEFORE commit with valid env_path + staging dir -> preserves env_path & cleans stage
+    new_3 = env_p.parent / ".switch-new-m3"
+    new_3.mkdir()
+    _write_switch_journal("mtx-3", "staging_env", new_3, env_p.parent / ".switch-bak-m3-absent")
+    r3 = recover_pending_transactions(config, mgr.db)
+    assert r3.ok and r3.actions[0].outcome == "rolled_back"
+    assert env_p.is_dir() and not new_3.exists()
+
+    # 4. Missing backup AFTER commit with valid env_path + leftover staging -> cleans stage & rolls forward
+    tx4 = "mtx-4"
+    new_4 = env_p.parent / ".switch-new-m4"
+    new_4.mkdir()
+    mgr.db.apply_python_switch_atomic(
+        project_id=proj.id,
+        tx_id=tx4,
+        links=link_tuples,
+        python_version=proj.python_version,
+        python_executable=proj.python_executable,
+        abi_tags=proj.abi_tags,
+    )
+    _write_switch_journal(tx4, "updating_registry", new_4, env_p.parent / ".switch-bak-m4-absent")
+    r4 = recover_pending_transactions(config, mgr.db)
+    assert r4.ok and r4.actions[0].outcome == "rolled_forward"
+    assert env_p.is_dir() and not new_4.exists()
+
+    # 5. Both staging & backup missing BEFORE and AFTER commit while env_path is valid -> preserves env_path
+    _write_switch_journal("mtx-5a", "staging_env", env_p.parent / ".none-new", env_p.parent / ".none-bak")
+    r5a = recover_pending_transactions(config, mgr.db)
+    assert r5a.ok and r5a.actions[0].outcome == "rolled_back" and env_p.is_dir()
+
+    tx5b = "mtx-5b"
+    mgr.db.apply_python_switch_atomic(
+        project_id=proj.id,
+        tx_id=tx5b,
+        links=link_tuples,
+        python_version=proj.python_version,
+        python_executable=proj.python_executable,
+        abi_tags=proj.abi_tags,
+    )
+    _write_switch_journal(tx5b, "committed_db", env_p.parent / ".none-new2", env_p.parent / ".none-bak2")
+    r5b = recover_pending_transactions(config, mgr.db)
+    assert r5b.ok and r5b.actions[0].outcome == "rolled_forward" and env_p.is_dir()
+
+    # 6. Current env missing while backup is valid (uncommitted) -> restores backup & is idempotent on repeat
+    bak_6 = env_p.parent / ".switch-bak-m6"
+    os.replace(env_p, bak_6)
+    _write_switch_journal("mtx-6", "swapping_env", env_p.parent / ".switch-new-m6-absent", bak_6)
+    r6 = recover_pending_transactions(config, mgr.db)
+    assert r6.ok and r6.actions[0].outcome == "rolled_back"
+    assert env_p.is_dir() and not bak_6.exists()
+    assert recover_pending_transactions(config, mgr.db).actions == []
+
+    # 7. Uncommitted corrupt/empty backup MUST NOT overwrite valid env_path -> raises RecoveryError
+    corrupt_bak = env_p.parent / ".switch-bak-corrupt"
+    corrupt_bak.mkdir()
+    jp7 = _write_switch_journal("mtx-7", "swapping_env", env_p.parent / ".switch-new-m7", corrupt_bak)
+    r7 = recover_pending_transactions(config, mgr.db)
+    assert not r7.ok
+    assert any("failed validation" in err for err in r7.errors)
+    assert env_p.is_dir()  # valid env untouched
+    jp7.unlink()
+    corrupt_bak.rmdir()
+
+    # 8. No provably valid env available (env_path invalid empty dir, backup absent, staging absent) -> raises explicit error
+    saved_env = env_p.parent / ".saved-valid-env"
+    os.replace(env_p, saved_env)
+    env_p.mkdir()  # incomplete/corrupt dir, no valid bin/python
+    jp8 = _write_switch_journal("mtx-8", "staging_env", env_p.parent / ".no-new", env_p.parent / ".no-bak")
+    r8 = recover_pending_transactions(config, mgr.db)
+    assert not r8.ok
+    assert any("no provably valid" in err for err in r8.errors)
+    jp8.unlink()
+    env_p.rmdir()
+    os.replace(saved_env, env_p)
+
+    assert check_integrity(config, mgr.db, project_name="matrix-proj").ok
+
+
+def test_p311_conftest_tmpdir_cleanup_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify conftest TMPDIR hooks only remove their exact run dir on success and preserve user data."""
+    import tests.conftest as cf
+
+    # Snapshot current session globals so outer pytest teardown remains unaffected
+    saved_state = (
+        cf._MANAGED_TEST_TMP_RUN,
+        cf._CREATED_TMP_PARENT,
+        os.environ.get("TMPDIR"),
+        tempfile.tempdir,
+    )
+    try:
+        custom_root = tmp_path / "preexisting-tmp-root"
+        custom_root.mkdir()
+        sibling_dir = custom_root / "user-unrelated-dir"
+        sibling_dir.mkdir()
+        sibling_file = sibling_dir / "keep.txt"
+        sibling_file.write_text("preserve-me", encoding="utf-8")
+
+        class _Opt:
+            basetemp = None
+
+        class _FakeConfig:
+            option = _Opt()
+
+        fake_cfg = _FakeConfig()
+        monkeypatch.setenv("PYSHARE_TEST_TMPDIR", str(custom_root))
+        cf.pytest_configure(fake_cfg)  # type: ignore[arg-type]
+
+        run_dir = cf._MANAGED_TEST_TMP_RUN
+        assert run_dir is not None
+        assert run_dir.parent == custom_root
+        assert run_dir.name.startswith(f"pytest-run-{os.getpid()}-")
+        assert fake_cfg.option.basetemp == str(run_dir / "basetemp")
+        assert cf._CREATED_TMP_PARENT is False
+
+        # Create read-only 0444 file inside 0555 dir inside run_dir (mimicking PyShare store)
+        ro_dir = run_dir / "ro-store"
+        ro_dir.mkdir()
+        ro_file = ro_dir / "mod.py"
+        ro_file.write_text("x = 1", encoding="utf-8")
+        os.chmod(ro_file, 0o444)
+        os.chmod(ro_dir, 0o555)
+
+        # Failed run (exitstatus=1) MUST NOT delete run_dir or sibling data
+        cf.pytest_sessionfinish(None, exitstatus=1)  # type: ignore[arg-type]
+        assert run_dir.exists()
+        assert sibling_file.read_text(encoding="utf-8") == "preserve-me"
+
+        # Passing run (exitstatus=0) MUST delete ONLY run_dir and preserve pre-existing custom_root & siblings
+        cf._MANAGED_TEST_TMP_RUN = run_dir
+        cf.pytest_sessionfinish(None, exitstatus=0)  # type: ignore[arg-type]
+        assert not run_dir.exists()
+        assert custom_root.is_dir()
+        assert sibling_file.read_text(encoding="utf-8") == "preserve-me"
+    finally:
+        cf._MANAGED_TEST_TMP_RUN, cf._CREATED_TMP_PARENT, old_tmpdir, old_tf = saved_state
+        if old_tmpdir is not None:
+            os.environ["TMPDIR"] = old_tmpdir
+        tempfile.tempdir = old_tf
