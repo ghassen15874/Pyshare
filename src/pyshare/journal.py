@@ -440,6 +440,8 @@ def _recover_locked(
                 actions.append(_recover_python_switch(config, db, journal, entry))
             elif kind == "package_build":
                 actions.append(_recover_package_build(config, db, journal, entry))
+            elif kind == "wheel_acquire":
+                actions.append(_recover_wheel_acquire(config, db, journal, entry))
             else:
                 errors.append(f"Unknown journal kind '{kind}' in {tx_id}")
         except Exception as exc:
@@ -1002,6 +1004,10 @@ _BUILD_OWNED_DIR_PREFIXES = (
     "build-home-",
     "build-meta-",
 )
+_ACQUIRE_OWNED_DIR_PREFIXES = (
+    "dl-",
+    "wheelbuild-",
+)
 
 
 def _open_dir_nofollow(path: Path) -> int:
@@ -1013,20 +1019,45 @@ def _open_dir_nofollow(path: Path) -> int:
     return os.open(path, flags)
 
 
-def remove_owned_build_path(
+def _rmtree_dir_fd_safe(dir_fd: int) -> None:
+    """Recursively delete all contents of an open `O_NOFOLLOW` directory fd without traversing symlinks."""
+    os.fchmod(dir_fd, 0o700)
+    with os.scandir(dir_fd) as it:
+        entries = list(it)
+    for entry in entries:
+        est = os.lstat(entry.name, dir_fd=dir_fd)
+        if stat.S_ISDIR(est.st_mode):
+            sub_fd = os.open(
+                entry.name,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=dir_fd,
+            )
+            try:
+                _rmtree_dir_fd_safe(sub_fd)
+            finally:
+                os.close(sub_fd)
+            os.rmdir(entry.name, dir_fd=dir_fd)
+        else:
+            os.unlink(entry.name, dir_fd=dir_fd)
+
+
+def remove_owned_tmp_path(
     tmp_dir: Path,
     candidate: Path,
     *,
+    prefixes: tuple[str, ...],
     ignore_errors: bool = False,
 ) -> tuple[bool, bool]:
-    """Safely delete a task-owned `build-*` path inside `tmp_dir` without following external symlinks.
+    """Safely delete a task-owned temporary directory inside `tmp_dir` without following external symlinks.
 
     Returns (removed_or_absent, is_owned). If `is_owned` is False, nothing on disk is touched.
     """
     if "\x00" in str(candidate) or ".." in candidate.parts:
         return False, False
     name = candidate.name
-    if not name.startswith(_BUILD_OWNED_DIR_PREFIXES):
+    if not name.startswith(prefixes):
         return False, False
 
     tmp_root = tmp_dir.resolve()
@@ -1060,8 +1091,6 @@ def remove_owned_build_path(
             return True, True
 
         if stat.S_ISDIR(st.st_mode):
-            verified_target = parent_resolved / name
-            # Atomically confirm non-symlink directory and make root writable via O_NOFOLLOW fd
             dir_fd = os.open(
                 name,
                 os.O_RDONLY
@@ -1070,23 +1099,11 @@ def remove_owned_build_path(
                 dir_fd=parent_fd,
             )
             try:
-                os.fchmod(dir_fd, 0o700)
+                _rmtree_dir_fd_safe(dir_fd)
             finally:
                 os.close(dir_fd)
-
-            make_writable_recursive(verified_target)
-            for cur_root, dirs, _files in os.walk(verified_target, topdown=True):
-                for dname in dirs:
-                    dp = Path(cur_root) / dname
-                    if not dp.is_symlink():
-                        try:
-                            os.chmod(dp, 0o700)
-                        except OSError:
-                            pass
-            make_writable_recursive(verified_target)
-            shutil.rmtree(verified_target, ignore_errors=ignore_errors)
-            removed = not verified_target.exists() and not verified_target.is_symlink()
-            return removed, True
+            os.rmdir(name, dir_fd=parent_fd)
+            return True, True
 
         os.unlink(name, dir_fd=parent_fd)
         return True, True
@@ -1097,6 +1114,65 @@ def remove_owned_build_path(
     finally:
         if parent_fd is not None:
             os.close(parent_fd)
+
+
+def remove_owned_build_path(
+    tmp_dir: Path,
+    candidate: Path,
+    *,
+    ignore_errors: bool = False,
+) -> tuple[bool, bool]:
+    """Safely delete a task-owned `build-*` path inside `tmp_dir` without following external symlinks."""
+    return remove_owned_tmp_path(
+        tmp_dir,
+        candidate,
+        prefixes=_BUILD_OWNED_DIR_PREFIXES,
+        ignore_errors=ignore_errors,
+    )
+
+
+def _recover_wheel_acquire(
+    config: PyShareConfig,
+    db: RegistryDB,
+    journal: TransactionJournal,
+    entry: dict[str, Any],
+) -> RecoveryAction:
+    """Clean up temporary download/sdist build staging dir of an interrupted wheel acquisition."""
+    tx_id = entry["tx_id"]
+    phase = entry["phase"]
+    data = entry["data"]
+
+    cleaned_name: str | None = None
+    skipped: str | None = None
+    raw_dir = data.get("download_dir")
+    if isinstance(raw_dir, str) and raw_dir:
+        candidate = Path(raw_dir)
+        existed = candidate.is_symlink() or candidate.exists()
+        removed, is_owned = remove_owned_tmp_path(
+            config.tmp_dir,
+            candidate,
+            prefixes=_ACQUIRE_OWNED_DIR_PREFIXES,
+            ignore_errors=True,
+        )
+        if not is_owned:
+            skipped = str(candidate)
+        elif existed and removed:
+            cleaned_name = candidate.name
+
+    journal.commit_and_remove(entry)
+    detail = (
+        f"Cleaned interrupted wheel_acquire at phase '{phase}': {cleaned_name}"
+        if cleaned_name
+        else f"Cleared interrupted wheel_acquire at phase '{phase}'"
+    )
+    if skipped:
+        detail += f" (preserved non-task path: {skipped})"
+    return RecoveryAction(
+        tx_id=tx_id,
+        kind="wheel_acquire",
+        outcome="rolled_back",
+        detail=detail,
+    )
 
 
 def _recover_package_build(

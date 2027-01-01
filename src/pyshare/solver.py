@@ -138,7 +138,9 @@ class CompositeArtifactProvider:
             return cached
 
         seen: dict[tuple[str, str], PackageMetadata] = {}
-        # Providers checked in order; central store entries win for matching (version, tag_key).
+        # Providers checked in order; central store entries win for matching (version, tag_key)
+        # ONLY when digests match (or are absent). Differing explicit wheel digests must remain
+        # visible so Store-first hash integrity raises StoreError instead of silently reusing.
         for provider in self.providers:
             for cand in provider.get_candidates(canon):
                 key = (cand.version, cand.tag_key)
@@ -146,7 +148,19 @@ class CompositeArtifactProvider:
                 if existing is None:
                     seen[key] = cand
                 elif existing.source != "store" and cand.source == "store":
-                    seen[key] = cand
+                    if (
+                        not existing.wheel_sha256
+                        or not cand.wheel_sha256
+                        or existing.wheel_sha256.lower() == cand.wheel_sha256.lower()
+                    ):
+                        seen[key] = cand
+                elif existing.source == "store" and cand.source != "store":
+                    if (
+                        existing.wheel_sha256
+                        and cand.wheel_sha256
+                        and existing.wheel_sha256.lower() != cand.wheel_sha256.lower()
+                    ):
+                        seen[key] = cand
 
         deduped = list(seen.values())
         self._cache[canon] = deduped

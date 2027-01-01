@@ -12,9 +12,11 @@ from typing import Sequence
 
 from pyshare import __version__
 from pyshare.adopt import migrate_venv, scan_venvs
+from pyshare.build_engine import BuildEngine, BuildResult
 from pyshare.config import PyShareConfig, get_config
 from pyshare.db import RegistryDB
-from pyshare.exceptions import PyShareError
+from pyshare.env import EnvInfo, inspect_python_env
+from pyshare.exceptions import ConfigError, ProjectNotFoundError, PyShareError
 from pyshare.gc import run_gc
 from pyshare.integrity import check_integrity
 from pyshare.journal import recover_pending_transactions
@@ -307,7 +309,7 @@ def _cmd_stats(args: argparse.Namespace, config: PyShareConfig) -> int:
         print(
             f"  Reclaimable (gc)   : {format_bytes(st.reclaimable_bytes)}"
         )
-    print(f"  Wheel/tmp cache    : {format_bytes(st.cache_bytes)}")
+    print(f"  Metadata/tmp cache : {format_bytes(st.cache_bytes)}")
 
     shared = [p for p in st.packages if p.saved_bytes > 0]
     if shared:
@@ -393,15 +395,17 @@ def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
             "reclaimed_store_bytes": report.reclaimed_store_bytes,
             "reclaimed_cache_bytes": report.reclaimed_cache_bytes,
             "total_reclaimed_bytes": report.total_reclaimed_bytes,
+            "errors": list(report.errors),
         }
         print(json.dumps(payload, indent=2))
-        return 0
+        return 1 if report.errors else 0
 
     prefix = "[dry-run] Would remove" if report.dry_run else "Removed"
     if (
         not report.removed_packages
         and not report.orphaned_dirs
         and report.reclaimed_cache_bytes == 0
+        and not report.errors
     ):
         print("Nothing to clean: all store packages are currently in use.")
         return 0
@@ -423,7 +427,9 @@ def _cmd_gc(args: argparse.Namespace, config: PyShareConfig) -> int:
             f"[{format_bytes(report.reclaimed_cache_bytes)}]"
         )
     print(f"Total reclaimed: {format_bytes(report.total_reclaimed_bytes)}")
-    return 0
+    for err in report.errors:
+        print(f"Warning: {err}", file=sys.stderr)
+    return 1 if report.errors else 0
 
 
 def _cmd_recover(args: argparse.Namespace, config: PyShareConfig) -> int:
@@ -1136,6 +1142,180 @@ def _cmd_migrate(args: argparse.Namespace, config: PyShareConfig) -> int:
     return 1 if errors else 0
 
 
+def parse_config_settings(items: Sequence[str] | None) -> dict[str, str | list[str]] | None:
+    """Parse repeatable PEP 517 `-C/--config-setting KEY=VALUE` CLI flags."""
+    if not items:
+        return None
+    settings: dict[str, str | list[str]] = {}
+    for raw in items:
+        if "=" not in raw:
+            raise ConfigError(
+                f"Invalid --config-setting {raw!r}; expected KEY=VALUE format."
+            )
+        key, value = raw.split("=", 1)
+        if not key or not key.strip() or key != key.strip():
+            raise ConfigError(
+                f"Invalid key in --config-setting {raw!r}; key must be a non-empty identifier."
+            )
+        existing = settings.get(key)
+        if existing is None:
+            settings[key] = value
+        elif isinstance(existing, list):
+            existing.append(value)
+        else:
+            settings[key] = [existing, value]
+    return settings
+
+
+def _resolve_build_target(
+    args: argparse.Namespace,
+    config: PyShareConfig,
+    source_path: Path,
+) -> tuple[Path | None, EnvInfo | None]:
+    """Resolve target interpreter using precedence: --python > --project > local config > active Python."""
+    if args.python and args.project:
+        raise ConfigError("Cannot specify both '--python' and '-p/--project'.")
+    if args.no_index and (args.index_url or args.extra_index_url):
+        raise ConfigError(
+            "Cannot combine '--no-index' with '--index-url' or '--extra-index-url'."
+        )
+
+    if args.python:
+        pm = PythonManager(config, RegistryDB(config))
+        interp = pm.resolve_interpreter_spec(args.python, register=False)
+        return Path(interp.canonical_path), None
+
+    if args.project:
+        mgr = ProjectManager(config)
+        project = mgr.resolve_project(project_name=args.project)
+        return None, inspect_python_env(Path(project.env_path))
+
+    search_dir = source_path if source_path.is_dir() else source_path.parent
+    pv_file = find_python_version_file(search_dir)
+    if pv_file is not None:
+        spec = read_python_version_file(pv_file)
+        pm = PythonManager(config, RegistryDB(config))
+        interp = pm.resolve_interpreter_spec(spec, register=False)
+        return Path(interp.canonical_path), None
+
+    mgr = ProjectManager(config)
+    try:
+        project = mgr.resolve_project(cwd=search_dir)
+        return None, inspect_python_env(Path(project.env_path))
+    except ProjectNotFoundError:
+        pass
+
+    return None, None
+
+
+def _build_result_to_dict(res: BuildResult) -> dict[str, object]:
+    return {
+        "kind": res.artifact_kind,
+        "filename": res.artifact_filename,
+        "path": str(res.artifact_path),
+        "sha256": res.artifact_sha256,
+        "isolated": res.isolated,
+        "build_backend": res.build_system.build_backend,
+        "build_requires": list(res.build_system.requires),
+        "dynamic_requires": list(res.dynamic_requires),
+        "build_deps": [f"{d.name}=={d.version}" for d in res.build_deps],
+        "reused_build_deps": list(res.reused_build_deps),
+        "stored_build_deps": list(res.stored_build_deps),
+        "config_settings": res.config_settings,
+    }
+
+
+def _cmd_build(args: argparse.Namespace, config: PyShareConfig) -> int:
+    if getattr(args, "no_cache", False):
+        print(
+            "Note: --no-cache is deprecated and has no effect; "
+            "PyShare does not maintain a persistent build cache.",
+            file=sys.stderr,
+        )
+
+    source_path = Path(args.source or ".").expanduser().resolve()
+    config_settings = parse_config_settings(args.config_setting)
+    target_python, target_env_info = _resolve_build_target(args, config, source_path)
+
+    want_sdist = bool(args.sdist)
+    want_wheel = bool(args.wheel or not args.sdist)
+
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+    engine = BuildEngine(config)
+    results: list[BuildResult] = []
+
+    if want_sdist:
+        sdist_res = engine.build(
+            source_path,
+            out_dir=out_dir,
+            target_env_info=target_env_info,
+            target_python=target_python,
+            artifact_kind="sdist",
+            isolated=not args.no_isolation,
+            config_settings=config_settings,
+            find_links=args.find_links,
+            no_index=args.no_index,
+            index_url=args.index_url,
+            extra_index_urls=args.extra_index_url,
+            resolver=args.resolver,
+        )
+        results.append(sdist_res)
+
+    if want_wheel:
+        wheel_source = results[0].artifact_path if (want_sdist and results) else source_path
+        wheel_out = (
+            out_dir
+            if out_dir is not None
+            else (source_path.parent if source_path.is_file() else source_path) / "dist"
+        )
+        wheel_res = engine.build(
+            wheel_source,
+            out_dir=wheel_out,
+            target_env_info=target_env_info,
+            target_python=target_python,
+            artifact_kind="wheel",
+            isolated=not args.no_isolation,
+            config_settings=config_settings,
+            find_links=args.find_links,
+            no_index=args.no_index,
+            index_url=args.index_url,
+            extra_index_urls=args.extra_index_url,
+            resolver=args.resolver,
+        )
+        results.append(wheel_res)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "source": str(source_path),
+                    "isolated": not args.no_isolation,
+                    "artifacts": [_build_result_to_dict(r) for r in results],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    for res in results:
+        if args.verbose:
+            if res.stdout:
+                print(res.stdout, end="" if res.stdout.endswith("\n") else "\n")
+            if res.stderr:
+                print(
+                    res.stderr,
+                    end="" if res.stderr.endswith("\n") else "\n",
+                    file=sys.stderr,
+                )
+        mode_note = "isolated" if res.isolated else "no-isolation"
+        print(
+            f"Built {res.artifact_kind}: {res.artifact_path} "
+            f"[{mode_note}, sha256={res.artifact_sha256[:12]}]"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pyshare",
@@ -1235,7 +1415,7 @@ def build_parser() -> argparse.ArgumentParser:
     # gc
     p_gc = sub.add_parser("gc", help="Remove unused packages from central storage")
     p_gc.add_argument("--dry-run", action="store_true", help="Show what would be removed without deleting")
-    p_gc.add_argument("--cache", action="store_true", help="Also clear downloaded wheel cache")
+    p_gc.add_argument("--cache", action="store_true", help="Also clear metadata cache")
     p_gc.add_argument("--json", action="store_true", help="Output JSON")
     p_gc.set_defaults(func=_cmd_gc)
 
@@ -1387,6 +1567,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_py_sw.add_argument("--pin", action="store_true", help="Also write .python-version after successful switch")
     p_py_sw.add_argument("--json", action="store_true", help="Output JSON")
     p_py_sw.set_defaults(func=_cmd_python_switch)
+
+    # build
+    p_build = sub.add_parser("build", help="Build wheel and/or sdist artifacts using PEP 517/518")
+    p_build.add_argument("source", nargs="?", default=".", help="Source directory or sdist archive (default: .)")
+    p_build.add_argument("--wheel", action="store_true", help="Build a wheel (default when --sdist is not set)")
+    p_build.add_argument("--sdist", action="store_true", help="Build a source distribution (.tar.gz)")
+    p_build.add_argument("-o", "--out-dir", help="Output directory (default: <source>/dist)")
+    p_build.add_argument("-p", "--project", help="Target registered project environment")
+    p_build.add_argument("--python", help="Target Python version, specifier, or executable path")
+    p_build.add_argument("--no-isolation", action="store_true", help="Disable isolated build environment")
+    p_build.add_argument("-C", "--config-setting", action="append", help="PEP 517 config setting KEY=VALUE (repeatable)")
+    p_build.add_argument("--no-cache", action="store_true", help=argparse.SUPPRESS)
+    p_build.add_argument("-f", "--find-links", action="append", help="Local wheel directory for build dependencies")
+    p_build.add_argument("--no-index", action="store_true", help="Resolve build dependencies offline without PyPI")
+    p_build.add_argument("-i", "--index-url", help="Base URL of Python Package Index for build dependencies")
+    p_build.add_argument("--extra-index-url", action="append", help="Extra package index URL for build dependencies")
+    p_build.add_argument(
+        "--resolver",
+        choices=("auto", "native", "pip", "uv"),
+        default=os.environ.get("PYSHARE_RESOLVER", "auto"),
+        help="Resolver backend for build dependencies (default: auto)",
+    )
+    p_build.add_argument("-v", "--verbose", action="store_true", help="Print captured backend stdout/stderr logs")
+    p_build.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_build.set_defaults(func=_cmd_build)
 
     return parser
 

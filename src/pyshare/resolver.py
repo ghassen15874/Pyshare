@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 from urllib.parse import unquote, urlparse
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -25,6 +27,8 @@ from pyshare.exceptions import (
     WheelError,
 )
 from pyshare.graph import DependencyGraph
+from pyshare.journal import TransactionJournal, remove_owned_tmp_path
+from pyshare.locks import LockManager
 from pyshare.metadata import (
     MetadataIndex,
     PackageMetadata,
@@ -100,6 +104,19 @@ class ResolvedPackage:
     extras: tuple[str, ...] = ()
     wheel_tags: tuple[str, ...] = ()
     source: str = "pip"
+    sdist_sha256: str | None = None
+
+    @property
+    def expected_wheel_sha256(self) -> str | None:
+        """Return expected `.whl` SHA-256 only when the resolved artifact is a wheel."""
+        return self.sha256 if self.is_wheel else None
+
+    @property
+    def expected_sdist_sha256(self) -> str | None:
+        """Return expected source archive SHA-256 when the resolved artifact is an sdist."""
+        if self.is_wheel:
+            return None
+        return self.sdist_sha256 or self.sha256
 
 
 @dataclass(frozen=True)
@@ -361,9 +378,20 @@ def resolve_plan(
         store = PackageStore(config, RegistryDB(config))
     metas: list[PackageMetadata] = []
     for rpkg in resolved:
-        sp_match = store.find_compatible(
-            rpkg.name, rpkg.version, env_info.supported_tags, verify=True
-        )
+        # When an sdist digest is explicitly pinned, Store wheels without source provenance
+        # cannot prove they were built from that exact tarball; do not claim Store reuse.
+        expected_whl_sha = rpkg.expected_wheel_sha256
+        expected_sd_sha = rpkg.expected_sdist_sha256
+        sp_match = None
+        if rpkg.is_wheel or expected_sd_sha is None:
+            sp_match = store.find_compatible(
+                rpkg.name,
+                rpkg.version,
+                env_info.supported_tags,
+                verify=True,
+                expected_sha256=expected_whl_sha,
+                expected_tag_key=rpkg.tag_key if rpkg.is_wheel else None,
+            )
         if sp_match is not None:
             metas.append(idx.get_store_metadata(sp_match))
         else:
@@ -375,7 +403,7 @@ def resolve_plan(
                     tag_key=rpkg.tag_key or "unknown",
                     wheel_tags=rpkg.wheel_tags or ((rpkg.tag_key,) if rpkg.tag_key else ()),
                     wheel_filename=rpkg.wheel_filename or "",
-                    wheel_sha256=rpkg.sha256 or "",
+                    wheel_sha256=expected_whl_sha or "",
                     requires_python=rpkg.requires_python,
                     requires_dist=tuple(rpkg.requires_dist),
                     source="wheel" if rpkg.download_url.startswith("file://") else "remote",
@@ -595,6 +623,7 @@ def _resolve_with_uv_then_pip(
                 is_wheel=pkg.is_wheel,
                 is_direct=is_direct,
                 requested_spec=direct_map.get(pkg.name),
+                sdist_sha256=pkg.sdist_sha256,
             )
         )
     return adjusted
@@ -612,7 +641,7 @@ def _resolve_with_pip(
     allow_sdist: bool,
 ) -> list[ResolvedPackage]:
     """Use pip's native resolver with `--dry-run --report` against the target env."""
-    config.tmp_dir.mkdir(parents=True, exist_ok=True)
+    config.ensure_dirs()
     report_path = config.tmp_dir / f"pip-report-{uuid.uuid4().hex[:8]}.json"
 
     pip_prefix, pip_env = _pip_runner()
@@ -667,10 +696,15 @@ def _resolve_with_pip(
         dl_info = item.get("download_info", {})
         url = dl_info.get("url", "")
         hashes = dl_info.get("archive_info", {}).get("hashes", {})
-        sha256 = hashes.get("sha256")
+        raw_sha256 = hashes.get("sha256")
         requires_dist = [str(r) for r in meta.get("requires_dist", [])]
 
         parsed_url = urlparse(url)
+        if not raw_sha256 and parsed_url.fragment:
+            for frag_part in parsed_url.fragment.split("&"):
+                if frag_part.startswith("sha256="):
+                    raw_sha256 = frag_part.split("=", 1)[1].strip() or None
+                    break
         filename = Path(unquote(parsed_url.path)).name
         is_wheel = filename.endswith(".whl")
         tag_key: str | None = None
@@ -697,7 +731,8 @@ def _resolve_with_pip(
                 tag_key=tag_key,
                 wheel_filename=filename if is_wheel else None,
                 download_url=url,
-                sha256=sha256,
+                sha256=raw_sha256 if is_wheel else None,
+                sdist_sha256=None if is_wheel else raw_sha256,
                 requires_dist=requires_dist,
                 is_wheel=is_wheel,
                 is_direct=is_direct,
@@ -708,7 +743,12 @@ def _resolve_with_pip(
     return resolved
 
 
-def acquire_wheel(
+def acquire_temporary_wheel_dirs() -> tuple[str, ...]:
+    return ("dl-", "wheelbuild-")
+
+
+@contextmanager
+def acquire_temporary_wheel(
     pkg: ResolvedPackage,
     env_info: EnvInfo,
     config: PyShareConfig,
@@ -718,125 +758,215 @@ def acquire_wheel(
     index_url: str | None = None,
     extra_index_urls: list[str] | None = None,
     allow_sdist: bool = False,
-) -> Path:
-    """Obtain a local .whl path for a resolved package, using cache or downloading/building."""
-    config.wheel_cache_dir.mkdir(parents=True, exist_ok=True)
+) -> Iterator[Path]:
+    """Obtain a temporary local .whl path for ingestion and delete owned staging afterwards.
+
+    Local ``file://`` wheelhouse paths are yielded directly without deletion.
+    Downloaded wheels and built sdists live strictly inside ``config.tmp_dir``
+    while registered in a ``wheel_acquire`` transaction journal and are
+    removed deterministically once Store registration succeeds or fails.
+    """
+    config.ensure_dirs()
     parsed_url = urlparse(pkg.download_url)
 
-    # 1. Local file:// wheel
+    # 1. Local file:// wheel (user-supplied external wheelhouse: verify, never delete)
+    expected_wheel_sha = pkg.expected_wheel_sha256
+    expected_sdist_sha = pkg.expected_sdist_sha256
     if parsed_url.scheme == "file" and pkg.is_wheel:
         local_path = Path(unquote(parsed_url.path))
-        if local_path.is_file():
-            if pkg.sha256 and compute_sha256(local_path) != pkg.sha256:
-                raise WheelError(
-                    f"SHA-256 mismatch for local wheel {local_path}"
-                )
-            return local_path
+        if not local_path.is_file():
+            raise DependencyResolutionError(
+                f"Local wheel file does not exist for {pkg.name}=={pkg.version}: {local_path}"
+            )
+        if expected_wheel_sha and compute_sha256(local_path) != expected_wheel_sha:
+            raise WheelError(f"SHA-256 mismatch for local wheel {local_path}")
+        validate_wheel(local_path)
+        yield local_path
+        return
 
-    # 2. Cached wheel in ~/.pyshare/cache/wheels/
-    if pkg.wheel_filename:
-        cached = config.wheel_cache_dir / pkg.wheel_filename
-        if cached.is_file():
-            try:
-                if pkg.sha256 and compute_sha256(cached) != pkg.sha256:
-                    cached.unlink()
-                else:
-                    validate_wheel(cached)
-                    return cached
-            except Exception:
-                if cached.exists():
-                    cached.unlink()
-
-    # 3. Download wheel atomically into tmp_dir before placing in wheel_cache_dir
-    if pkg.is_wheel:
-        pip_prefix, pip_env = _pip_runner()
-        dl_dir = config.tmp_dir / f"dl-{uuid.uuid4().hex[:8]}"
-        dl_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            cmd = [
-                *pip_prefix,
-                "--python",
-                str(env_info.python_executable),
-                "download",
-                "--no-deps",
-                "--only-binary",
-                ":all:",
-                "--no-input",
-                "--disable-pip-version-check",
-                "--dest",
-                str(dl_dir),
-            ]
-            if no_index:
-                cmd.append("--no-index")
-            if index_url:
-                cmd.extend(["--index-url", index_url])
-            for extra in extra_index_urls or []:
-                cmd.extend(["--extra-index-url", extra])
-            for fl in find_links or []:
-                cmd.extend(["--find-links", fl])
-            target = pkg.download_url if pkg.download_url else f"{pkg.name}=={pkg.version}"
-            cmd.append(target)
-
-            res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
-            if res.returncode != 0:
-                raise DependencyResolutionError(
-                    f"Failed to download wheel for {pkg.name}=={pkg.version}:\n"
-                    f"{res.stderr.strip() or res.stdout.strip()}"
-                )
-            downloaded = list(dl_dir.glob("*.whl"))
-            if len(downloaded) != 1:
-                raise WheelError(
-                    f"Expected 1 downloaded wheel for {pkg.name}=={pkg.version}, found {len(downloaded)}"
-                )
-            dl_whl = downloaded[0]
-            if pkg.sha256 and compute_sha256(dl_whl) != pkg.sha256:
-                raise WheelError(
-                    f"Downloaded wheel checksum mismatch for {dl_whl.name}"
-                )
-            validate_wheel(dl_whl)
-            dest_name = pkg.wheel_filename or dl_whl.name
-            dest_path = config.wheel_cache_dir / dest_name
-            os.replace(dl_whl, dest_path)
-            return dest_path
-        finally:
-            shutil.rmtree(dl_dir, ignore_errors=True)
-
-    # 4. Sdist fallback only when explicitly enabled
-    if not allow_sdist:
+    if not pkg.is_wheel and not allow_sdist:
         raise CompatibilityError(
             f"No wheel available for {pkg.name}=={pkg.version}; pass --allow-sdist to build."
         )
 
-    pip_prefix, pip_env = _pip_runner()
-    build_dir = config.tmp_dir / f"wheelbuild-{uuid.uuid4().hex[:8]}"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        cmd = [
-            *pip_prefix,
-            "--python",
-            str(env_info.python_executable),
-            "wheel",
-            "--no-deps",
-            "--no-input",
-            "--disable-pip-version-check",
-            "--wheel-dir",
-            str(build_dir),
-            pkg.download_url or f"{pkg.name}=={pkg.version}",
-        ]
-        res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            raise DependencyResolutionError(
-                f"Failed to build wheel for {pkg.name}=={pkg.version}:\n"
-                f"{res.stderr.strip() or res.stdout.strip()}"
-            )
-        built_wheels = list(build_dir.glob("*.whl"))
-        if len(built_wheels) != 1:
-            raise WheelError(
-                f"Expected 1 built wheel for {pkg.name}=={pkg.version}, found {len(built_wheels)}"
-            )
-        validate_wheel(built_wheels[0])
-        dest = config.wheel_cache_dir / built_wheels[0].name
-        os.replace(built_wheels[0], dest)
-        return dest
-    finally:
-        shutil.rmtree(build_dir, ignore_errors=True)
+    prefix = "dl-" if pkg.is_wheel else "wheelbuild-"
+    work_dir = config.tmp_dir / f"{prefix}{uuid.uuid4().hex[:12]}"
+    journal = TransactionJournal(config)
+    locks = LockManager(config)
+
+    with locks.gc_shared(operation="wheel_acquire"):
+        tx = journal.begin(
+            "wheel_acquire",
+            "acquiring",
+            {
+                "name": pkg.name,
+                "version": pkg.version,
+                "download_dir": str(work_dir),
+            },
+        )
+        try:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(work_dir, 0o700)
+            pip_prefix, pip_env = _pip_runner()
+
+            if pkg.is_wheel:
+                cmd = [
+                    *pip_prefix,
+                    "--python",
+                    str(env_info.python_executable),
+                    "download",
+                    "--no-deps",
+                    "--only-binary",
+                    ":all:",
+                    "--no-input",
+                    "--disable-pip-version-check",
+                    "--dest",
+                    str(work_dir),
+                ]
+                if no_index:
+                    cmd.append("--no-index")
+                if index_url:
+                    cmd.extend(["--index-url", index_url])
+                for extra in extra_index_urls or []:
+                    cmd.extend(["--extra-index-url", extra])
+                for fl in find_links or []:
+                    cmd.extend(["--find-links", fl])
+                target = pkg.download_url if pkg.download_url else f"{pkg.name}=={pkg.version}"
+                cmd.append(target)
+
+                res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
+                if res.returncode != 0:
+                    raise DependencyResolutionError(
+                        f"Failed to download wheel for {pkg.name}=={pkg.version}:\n"
+                        f"{res.stderr.strip() or res.stdout.strip()}"
+                    )
+                downloaded = list(work_dir.glob("*.whl"))
+                if len(downloaded) != 1:
+                    raise WheelError(
+                        f"Expected 1 downloaded wheel for {pkg.name}=={pkg.version}, found {len(downloaded)}"
+                    )
+                dl_whl = downloaded[0]
+                if expected_wheel_sha and compute_sha256(dl_whl) != expected_wheel_sha:
+                    raise WheelError(f"Downloaded wheel checksum mismatch for {dl_whl.name}")
+                validate_wheel(dl_whl)
+                journal.advance(tx, "staged", {"wheel_path": str(dl_whl)})
+                yield dl_whl
+            else:
+                # Sdist fallback only when explicitly enabled
+                build_target = pkg.download_url or f"{pkg.name}=={pkg.version}"
+                if parsed_url.scheme == "file":
+                    local_sdist = Path(unquote(parsed_url.path))
+                    if not local_sdist.is_file():
+                        raise DependencyResolutionError(
+                            f"Local sdist file does not exist for {pkg.name}=={pkg.version}: {local_sdist}"
+                        )
+                    if expected_sdist_sha and compute_sha256(local_sdist) != expected_sdist_sha:
+                        raise WheelError(
+                            f"SDist checksum mismatch for local archive {local_sdist.name}"
+                        )
+                    build_target = str(local_sdist)
+                elif expected_sdist_sha:
+                    sdist_dl_dir = work_dir / "sdist"
+                    sdist_dl_dir.mkdir(parents=True, exist_ok=True)
+                    os.chmod(sdist_dl_dir, 0o700)
+                    dl_cmd = [
+                        *pip_prefix,
+                        "--python",
+                        str(env_info.python_executable),
+                        "download",
+                        "--no-deps",
+                        "--no-binary",
+                        ":all:",
+                        "--no-input",
+                        "--disable-pip-version-check",
+                        "--dest",
+                        str(sdist_dl_dir),
+                    ]
+                    if no_index:
+                        dl_cmd.append("--no-index")
+                    if index_url:
+                        dl_cmd.extend(["--index-url", index_url])
+                    for extra in extra_index_urls or []:
+                        dl_cmd.extend(["--extra-index-url", extra])
+                    for fl in find_links or []:
+                        dl_cmd.extend(["--find-links", fl])
+                    dl_cmd.append(build_target)
+
+                    dl_res = subprocess.run(dl_cmd, env=pip_env, capture_output=True, text=True, check=False)
+                    if dl_res.returncode != 0:
+                        raise DependencyResolutionError(
+                            f"Failed to download sdist for {pkg.name}=={pkg.version}:\n"
+                            f"{dl_res.stderr.strip() or dl_res.stdout.strip()}"
+                        )
+                    sdist_files = [p for p in sorted(sdist_dl_dir.iterdir()) if p.is_file() and not p.is_symlink()]
+                    if len(sdist_files) != 1:
+                        raise WheelError(
+                            f"Expected 1 downloaded sdist for {pkg.name}=={pkg.version}, found {len(sdist_files)}"
+                        )
+                    dl_sdist = sdist_files[0]
+                    if compute_sha256(dl_sdist) != expected_sdist_sha:
+                        raise WheelError(
+                            f"Downloaded sdist checksum mismatch for {dl_sdist.name}"
+                        )
+                    build_target = str(dl_sdist)
+
+                cmd = [
+                    *pip_prefix,
+                    "--python",
+                    str(env_info.python_executable),
+                    "wheel",
+                    "--no-deps",
+                    "--no-input",
+                    "--disable-pip-version-check",
+                    "--wheel-dir",
+                    str(work_dir),
+                ]
+                if no_index:
+                    cmd.append("--no-index")
+                if index_url:
+                    cmd.extend(["--index-url", index_url])
+                for extra in extra_index_urls or []:
+                    cmd.extend(["--extra-index-url", extra])
+                for fl in find_links or []:
+                    cmd.extend(["--find-links", fl])
+                cmd.append(build_target)
+
+                res = subprocess.run(cmd, env=pip_env, capture_output=True, text=True, check=False)
+                if res.returncode != 0:
+                    raise DependencyResolutionError(
+                        f"Failed to build wheel for {pkg.name}=={pkg.version}:\n"
+                        f"{res.stderr.strip() or res.stdout.strip()}"
+                    )
+                built_wheels = list(work_dir.glob("*.whl"))
+                if len(built_wheels) != 1:
+                    raise WheelError(
+                        f"Expected 1 built wheel for {pkg.name}=={pkg.version}, found {len(built_wheels)}"
+                    )
+                validate_wheel(built_wheels[0])
+                journal.advance(tx, "staged", {"wheel_path": str(built_wheels[0])})
+                yield built_wheels[0]
+        finally:
+            cleanup_err: OSError | None = None
+            removed = False
+            try:
+                removed, _owned = remove_owned_tmp_path(
+                    config.tmp_dir,
+                    work_dir,
+                    prefixes=acquire_temporary_wheel_dirs(),
+                    ignore_errors=False,
+                )
+            except OSError as exc:
+                cleanup_err = exc
+            if removed:
+                journal.commit_and_remove(tx)
+            elif cleanup_err is not None:
+                active_exc = sys.exc_info()[1]
+                if active_exc is not None:
+                    if hasattr(active_exc, "add_note"):
+                        active_exc.add_note(
+                            f"Temporary acquisition cleanup failed (journal preserved): {cleanup_err}"
+                        )
+                else:
+                    raise WheelError(
+                        f"Failed cleaning temporary acquisition directory '{work_dir}': {cleanup_err}"
+                    ) from cleanup_err

@@ -146,24 +146,69 @@ class PackageStore:
         env_tags: list[str],
         *,
         verify: bool = True,
+        expected_sha256: str | None = None,
+        expected_tag_key: str | None = None,
     ) -> StorePackageRecord | None:
-        """Return the best ABI/platform-compatible verified store entry for (name, version)."""
+        """Return the best ABI/platform-compatible verified store entry for (name, version).
+
+        When ``expected_sha256`` is supplied, an existing entry is reused only if
+        its registered ``wheel_sha256`` matches ``expected_sha256``. Mismatching
+        hash conflicts for the same package identity raise ``StoreError`` rather
+        than silently reusing different bytes.
+        """
         canon = canonicalize_name(name)
         candidates = self.db.find_store_candidates(canon, version)
-        best_pkg: StorePackageRecord | None = None
-        best_rank: int | None = None
+        norm_expected = expected_sha256.strip().lower() if expected_sha256 else None
 
+        compatible: list[tuple[int, StorePackageRecord]] = []
         for cand in candidates:
             sp_path = Path(cand.store_path)
             if not (sp_path.is_dir() and (sp_path / STORE_META_FILENAME).is_file()):
                 continue
             rank = is_tag_set_compatible(cand.wheel_tags, env_tags)
-            if rank is not None and (best_rank is None or rank < best_rank):
-                best_rank = rank
-                best_pkg = cand
+            if rank is not None:
+                compatible.append((rank, cand))
+
+        best_pkg: StorePackageRecord | None = None
+        if norm_expected is not None:
+            exact_matches = [
+                (rank, cand)
+                for rank, cand in compatible
+                if (cand.wheel_sha256 or "").lower() == norm_expected
+            ]
+            if exact_matches:
+                exact_matches.sort(key=lambda pair: pair[0])
+                best_pkg = exact_matches[0][1]
+            else:
+                conflicting = [
+                    cand
+                    for _rank, cand in compatible
+                    if expected_tag_key is None or cand.tag_key == expected_tag_key
+                ]
+                if conflicting:
+                    conflict_rec = conflicting[0]
+                    raise StoreError(
+                        f"Store conflict for {canon}=={version} ({conflict_rec.tag_key}): "
+                        f"registered sha256 {(conflict_rec.wheel_sha256 or 'none')[:12]} "
+                        f"differs from expected {norm_expected[:12]}"
+                    )
+        elif compatible:
+            compatible.sort(key=lambda pair: pair[0])
+            best_pkg = compatible[0][1]
 
         if best_pkg is not None and verify:
-            self.verify_entry(best_pkg, verify_hashes=True, verify_permissions=True)
+            meta = self.verify_entry(best_pkg, verify_hashes=True, verify_permissions=True)
+            meta_sha = meta.get("wheel_sha256")
+            if (
+                norm_expected is not None
+                and isinstance(meta_sha, str)
+                and meta_sha
+                and meta_sha.lower() != norm_expected
+            ):
+                raise IntegrityError(
+                    f"Store metadata wheel_sha256 mismatch for {canon}=={version} "
+                    f"({best_pkg.tag_key}): metadata {meta_sha[:12]} differs from expected {norm_expected[:12]}"
+                )
 
         return best_pkg
 
@@ -303,7 +348,7 @@ class PackageStore:
             )
             try:
                 if entry_dir.exists():
-                    self.config.tmp_dir.mkdir(parents=True, exist_ok=True)
+                    self.config.ensure_dirs()
                     os.chmod(entry_dir, 0o755)
                     os.replace(entry_dir, trash_dir)
                     fsync_dir(entry_dir.parent)

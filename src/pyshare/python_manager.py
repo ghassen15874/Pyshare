@@ -433,8 +433,17 @@ class PythonManager:
         if "-" in normalized and not any(op in normalized for op in "<>=!~"):
             impl_filter, ver_spec = normalized.split("-", 1)
 
-        interpreters, _ = self.list_interpreters(refresh=False)
-        candidates = interpreters
+        if register:
+            interpreters, _ = self.list_interpreters(refresh=False)
+            candidates = interpreters
+        else:
+            records = self.db.list_python_interpreters()
+            candidates = [
+                checked
+                for rec in records
+                if (checked := self._revalidate_record(rec, remove_if_missing=False))
+                is not None
+            ]
         if not candidates:
             candidates = self.discover_interpreters(persist=register)
 

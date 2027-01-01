@@ -491,6 +491,10 @@ def _extract_tar_safe(
         for m, norm, kind in raw_records:
             rel = _strip_prefix(norm, stripped_prefix)
             if rel is None:
+                if kind != "dir":
+                    raise SdistError(
+                        f"Invalid non-directory archive entry matching top-level prefix '{norm}' ({kind})"
+                    )
                 continue
 
             if rel in explicit_kinds:
@@ -670,6 +674,10 @@ def _extract_zip_safe(
         for info, norm, kind, sym_target in raw_records:
             rel = _strip_prefix(norm, stripped_prefix)
             if rel is None:
+                if kind != "dir":
+                    raise SdistError(
+                        f"Invalid non-directory zip entry matching top-level prefix '{norm}' ({kind})"
+                    )
                 continue
 
             if rel in explicit_kinds:

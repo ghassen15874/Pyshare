@@ -145,6 +145,7 @@ pyshare check
 | `pyshare why [project] <pkg>` | Explain every dependency chain requiring `<pkg>` in the project (`--resolved`, `--json`). |
 | `pyshare lock [project]` | Generate/upgrade deterministic v2 `pyshare.lock` (`--check` validates both v1 & v2 read-only; `--require-v2` rejects v1; `--migrate` upgrades v1 to v2). |
 | `pyshare python <cmd>` | Discover, list, inspect, pin (`.python-version`), and ABI-safely switch project Python interpreters (`list`, `discover`, `inspect`, `show`, `pin`, `switch`). |
+| `pyshare build [source]` | Build wheel and/or sdist outputs via PEP 517/518 into `--out-dir`/`dist/` without internal artifact caching (`--wheel`, `--sdist`, `--python`, `-p`, `--no-isolation`, `-C`, `--json`). |
 | `pyshare uninstall <pkgs...>` | Remove direct dependencies and prune unreferenced transitive dependencies from the project. |
 | `pyshare run [-p <name>] -- <cmd>` | Execute a command inside the target project's virtual environment. |
 | `pyshare env [-p <name>]` | Display project paths, interpreter details, and venv activation command. |
@@ -154,13 +155,15 @@ pyshare check
 | `pyshare store` | Show all packages stored centrally with reference counts (`--json`). |
 | `pyshare stats` | Display physical vs. virtual storage usage and disk savings (`--json`). |
 | `pyshare check` | Verify store SHA-256 integrity, permissions, symlinks, manifests, and lockfiles (`--repair`, `--project`, `--json`). |
-| `pyshare gc` | Safely remove unused central store packages and orphaned directories (`--dry-run`, `--cache`, `--json`). |
-| `pyshare recover` | Recover interrupted transaction journals and stale process locks (`--force`, `--json`). |
+| `pyshare gc` | Safely remove unused central store packages, orphaned directories, and optional metadata cache (`--dry-run`, `--cache`, `--json`). |
+| `pyshare recover` | Recover interrupted transaction journals and stale process locks (mutates journal/lock/Store state; not read-only) (`--force`, `--json`). |
 | `pyshare scan [root]` | Discover existing standalone virtual environments (`--include-tools`, `--json`). |
 | `pyshare migrate [target]` | Adopt existing venv(s) into PyShare central storage (`--scan`, `--delete-old`, `--dry-run`, `--json`). |
 | `pyshare remove <name>` | Unregister a project and delete its isolated venv (`--delete-dir`). |
 
 Set `PYSHARE_HOME` or pass `--home <path>` globally to isolate or customize the central store location.
+
+**Storage Principle:** PyShare does not persist downloaded or built package archives (`.whl` or `.tar.gz`) as internal caches. **The Central Store (`~/.pyshare/store/`) is the single persistent shared package layer.** Downloaded wheels and temporary PEP 517 build artifacts exist only inside `cache/tmp/` while validated and ingested into the Central Store, and are deleted deterministically after Store commit (except explicit user-requested outputs written to `--out-dir`/`dist/` by standalone `pyshare build`). Any legacy `~/.pyshare/cache/wheels/` or `~/.pyshare/cache/builds/` directories left from earlier installations are never read or used by PyShare. If a package is removed from the Central Store, future requests acquire or build it again rather than restoring from a hidden archive cache.
 
 ---
 
@@ -185,8 +188,8 @@ Set `PYSHARE_HOME` or pass `--home <path>` globally to isolate or customize the 
 │   ├── locks/                            # fcntl process locks with PID/boot identity
 │   └── journal/                          # Durable write-ahead transaction journals
 └── cache/
-    ├── wheels/                           # Validated downloaded wheels
-    └── tmp/                              # Ephemeral staging & GC trash directories
+    ├── metadata/                         # Optional resolver metadata index (no archives)
+    └── tmp/                              # Ephemeral download/build staging & GC trash
 ```
 
 ---

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
+
+from pyshare.exceptions import ConfigError
 
 
 DEFAULT_HOME = Path("~/.pyshare")
@@ -57,32 +60,111 @@ class PyShareConfig:
         return self.home / "cache"
 
     @property
-    def wheel_cache_dir(self) -> Path:
-        return self.cache_dir / "wheels"
-
-    @property
     def tmp_dir(self) -> Path:
         return self.cache_dir / "tmp"
 
     def ensure_dirs(self) -> None:
-        """Create the ~/.pyshare directory hierarchy if it does not exist."""
+        """Create the ~/.pyshare directory hierarchy safely and harden private dirs to 0700."""
+        if os.path.islink(self.home):
+            raise ConfigError(
+                f"Unsafe PyShare directory 'home': symbolic link is not allowed."
+            )
+        self.home.mkdir(parents=True, exist_ok=True)
         for directory in (
-            self.home,
             self.store_dir,
             self.environments_dir,
             self.registry_dir,
-            self.locks_dir,
-            self.journal_dir,
             self.cache_dir,
-            self.wheel_cache_dir,
-            self.tmp_dir,
         ):
+            if os.path.islink(directory):
+                raise ConfigError(
+                    f"Unsafe PyShare directory '{directory.name}': symbolic link is not allowed."
+                )
             directory.mkdir(parents=True, exist_ok=True)
-        for private_dir in (self.locks_dir, self.journal_dir):
+
+        self._ensure_private_dir_safe("registry", "locks", "locks_dir")
+        self._ensure_private_dir_safe("registry", "journal", "journal_dir")
+        self._ensure_private_dir_safe("cache", "tmp", "tmp_dir")
+
+    def _ensure_private_dir_safe(self, parent_name: str, leaf_name: str, label: str) -> None:
+        """Create and 0o700-harden a private subdir using O_NOFOLLOW descriptors without following symlinks."""
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        euid = os.geteuid()
+
+        try:
+            home_fd = os.open(self.home, dir_flags)
+        except OSError as exc:
+            raise ConfigError(
+                f"Unsafe PyShare directory 'home': failed non-symlink open ({exc.strerror or exc})."
+            ) from exc
+
+        try:
+            hst = os.fstat(home_fd)
+            if euid != 0 and hst.st_uid != euid:
+                raise ConfigError(
+                    f"Unsafe PyShare directory 'home': unexpected owner uid={hst.st_uid}."
+                )
+
             try:
-                os.chmod(private_dir, 0o700)
-            except OSError:
+                os.mkdir(parent_name, 0o755, dir_fd=home_fd)
+            except FileExistsError:
                 pass
+            pst = os.lstat(parent_name, dir_fd=home_fd)
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                raise ConfigError(
+                    f"Unsafe PyShare parent directory for '{label}': symbolic link or non-directory rejected."
+                )
+
+            try:
+                parent_fd = os.open(parent_name, dir_flags, dir_fd=home_fd)
+            except OSError as exc:
+                raise ConfigError(
+                    f"Unsafe PyShare parent directory for '{label}': {exc.strerror or exc}."
+                ) from exc
+
+            try:
+                p_fst = os.fstat(parent_fd)
+                if euid != 0 and p_fst.st_uid != euid:
+                    raise ConfigError(
+                        f"Unsafe PyShare parent directory for '{label}': unexpected owner uid={p_fst.st_uid}."
+                    )
+
+                try:
+                    os.mkdir(leaf_name, 0o700, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+
+                lst = os.lstat(leaf_name, dir_fd=parent_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    raise ConfigError(
+                        f"Unsafe private directory '{label}': path is a symbolic link."
+                    )
+                if not stat.S_ISDIR(lst.st_mode):
+                    raise ConfigError(
+                        f"Unsafe private directory '{label}': path is not a directory."
+                    )
+
+                try:
+                    leaf_fd = os.open(leaf_name, dir_flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise ConfigError(
+                        f"Unsafe private directory '{label}': symlink or non-directory rejected ({exc.strerror or exc})."
+                    ) from exc
+
+                try:
+                    fst = os.fstat(leaf_fd)
+                    if euid != 0 and fst.st_uid != euid:
+                        raise ConfigError(
+                            f"Unsafe private directory '{label}': unexpected owner uid={fst.st_uid}."
+                        )
+                    if stat.S_IMODE(fst.st_mode) != 0o700:
+                        os.fchmod(leaf_fd, 0o700)
+                finally:
+                    os.close(leaf_fd)
+            finally:
+                os.close(parent_fd)
+        finally:
+            os.close(home_fd)
 
 
 def get_config(home: str | Path | None = None) -> PyShareConfig:

@@ -40,7 +40,7 @@ from pyshare.journal import (
 from pyshare.linker import link_package_to_env
 from pyshare.locks import LockManager
 from pyshare.pep517 import DEFAULT_HOOK_TIMEOUT_SECONDS, Pep517HookResult, run_pep517_hook
-from pyshare.resolver import ResolvedPackage, acquire_wheel, resolve_dependencies
+from pyshare.resolver import ResolvedPackage, acquire_temporary_wheel, resolve_dependencies
 from pyshare.sdist import (
     BuildSystemSpec,
     SafeSdistExtractionResult,
@@ -208,14 +208,20 @@ class BuildEngine:
         # Ensure every resolved build dependency is verified in the central store
         store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
         for rpkg in resolved:
+            expected_whl_sha = rpkg.expected_wheel_sha256
             sp = self.store.find_compatible(
-                rpkg.name, rpkg.version, build_env_info.supported_tags, verify=True
+                rpkg.name,
+                rpkg.version,
+                build_env_info.supported_tags,
+                verify=True,
+                expected_sha256=expected_whl_sha,
+                expected_tag_key=rpkg.tag_key if rpkg.is_wheel else None,
             )
             if sp is not None:
                 store_items.append((rpkg, sp, "reused"))
                 continue
 
-            wheel_path = acquire_wheel(
+            with acquire_temporary_wheel(
                 rpkg,
                 env_info=build_env_info,
                 config=self.config,
@@ -224,8 +230,8 @@ class BuildEngine:
                 index_url=index_url,
                 extra_index_urls=extra_index_urls,
                 allow_sdist=False,
-            )
-            sp = self.store.ingest_wheel(wheel_path)
+            ) as wheel_path:
+                sp = self.store.ingest_wheel(wheel_path)
             if is_tag_set_compatible(sp.wheel_tags, build_env_info.supported_tags) is None:
                 raise CompatibilityError(
                     f"Build dependency {sp.wheel_filename} is incompatible with Python {build_env_info.python_version}"
@@ -314,24 +320,23 @@ class BuildEngine:
             else (source_path.parent if is_archive else source_path) / "dist"
         )
 
-        # Write WAL journal BEFORE creating any task-owned temp directories
-        tx = self.journal.begin(
-            "package_build",
-            "initializing",
-            {
-                "source_path": str(source_path),
-                "artifact_kind": artifact_kind,
-                "out_dir": str(final_out_dir),
-                "owned_dirs": [str(p) for p in owned_dirs],
-            },
-        )
-
         created_dirs: list[Path] = []
         stdout_logs: list[str] = []
         stderr_logs: list[str] = []
 
-        try:
-            with self.locks.gc_shared(operation="package_build"):
+        with self.locks.gc_shared(operation="package_build"):
+            # Write WAL journal BEFORE creating any task-owned temp directories
+            tx = self.journal.begin(
+                "package_build",
+                "initializing",
+                {
+                    "source_path": str(source_path),
+                    "artifact_kind": artifact_kind,
+                    "out_dir": str(final_out_dir),
+                    "owned_dirs": [str(p) for p in owned_dirs],
+                },
+            )
+            try:
                 self._check_tmp_disk_space(min_free_bytes)
 
                 for d in (task_out_dir, task_home_dir):
@@ -355,9 +360,12 @@ class BuildEngine:
                     env_info_for_tags = target_env_info
                     raw_py = target_env_info.python_executable
                     base_python = _resolve_build_base_python(raw_py)
+                    probed = probe_interpreter(base_python)
                 elif target_python is not None:
                     probed = probe_interpreter(target_python)
                     base_python = _resolve_build_base_python(Path(probed.canonical_path))
+                    if base_python != Path(probed.canonical_path):
+                        probed = probe_interpreter(base_python)
                     env_info_for_tags = EnvInfo(
                         env_path=base_python.parent.parent,
                         python_executable=base_python,
@@ -383,6 +391,7 @@ class BuildEngine:
 
                 fl_list = list(find_links or [])
                 ei_list = list(extra_index_urls or [])
+
                 already_linked: dict[str, StorePackageRecord] = {}
                 resolved_deps: list[ResolvedPackage] = []
                 reused_deps: list[str] = []
@@ -564,6 +573,9 @@ class BuildEngine:
                         )
 
                 artifact_sha = compute_sha256(staged_artifact)
+                all_stdout = "".join(stdout_logs)
+                all_stderr = "".join(stderr_logs)
+
                 dest_artifact = final_out_dir / staged_artifact.name
                 _copy_artifact_atomic(staged_artifact, dest_artifact)
 
@@ -582,36 +594,36 @@ class BuildEngine:
                     wheel_info=wheel_info,
                     metadata_dir_name=meta_dir_name,
                     extraction=extraction_res,
-                    stdout="".join(stdout_logs),
-                    stderr="".join(stderr_logs),
+                    stdout=all_stdout,
+                    stderr=all_stderr,
                 )
-        finally:
-            cleanup_ok = True
-            cleanup_errors: list[str] = []
-            for d in reversed(created_dirs):
-                try:
-                    removed, _is_owned = remove_owned_build_path(
-                        self.config.tmp_dir, d, ignore_errors=False
-                    )
-                    if not removed:
+            finally:
+                cleanup_ok = True
+                cleanup_errors: list[str] = []
+                for d in reversed(created_dirs):
+                    try:
+                        removed, _is_owned = remove_owned_build_path(
+                            self.config.tmp_dir, d, ignore_errors=False
+                        )
+                        if not removed:
+                            cleanup_ok = False
+                    except OSError as exc:
                         cleanup_ok = False
-                except OSError as exc:
-                    cleanup_ok = False
-                    cleanup_errors.append(f"{d.name}: {exc}")
-            if cleanup_ok:
-                self.journal.commit_and_remove(tx)
-            elif cleanup_errors:
-                import sys
+                        cleanup_errors.append(f"{d.name}: {exc}")
+                if cleanup_ok:
+                    self.journal.commit_and_remove(tx)
+                elif cleanup_errors:
+                    import sys
 
-                active_exc = sys.exc_info()[1]
-                if active_exc is not None:
-                    if hasattr(active_exc, "add_note"):
-                        active_exc.add_note(
-                            "Build cleanup also failed (journal preserved for recovery): "
+                    active_exc = sys.exc_info()[1]
+                    if active_exc is not None:
+                        if hasattr(active_exc, "add_note"):
+                            active_exc.add_note(
+                                "Build cleanup also failed (journal preserved for recovery): "
+                                + "; ".join(cleanup_errors)
+                            )
+                    else:
+                        raise BuildError(
+                            "Failed cleaning build staging directories: "
                             + "; ".join(cleanup_errors)
                         )
-                else:
-                    raise BuildError(
-                        "Failed cleaning build staging directories: "
-                        + "; ".join(cleanup_errors)
-                    )

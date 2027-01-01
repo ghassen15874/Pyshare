@@ -8,7 +8,11 @@ from pathlib import Path
 
 from pyshare.config import PyShareConfig
 from pyshare.db import RegistryDB, StorePackageRecord
-from pyshare.journal import TransactionJournal, recover_pending_transactions
+from pyshare.journal import (
+    TransactionJournal,
+    _collect_live_tmp_paths,
+    recover_pending_transactions,
+)
 from pyshare.locks import LockManager
 from pyshare.store import PackageStore
 from pyshare.wheel import make_writable_recursive
@@ -24,6 +28,7 @@ class GCReport:
     reclaimed_cache_bytes: int
     removed_cache_files: int
     orphaned_dirs: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
 
     @property
     def total_reclaimed_bytes(self) -> int:
@@ -117,15 +122,10 @@ def run_gc(
 
         reclaimed_cache_bytes = 0
         removed_cache_files = 0
+        cache_errors: list[str] = []
 
         if config.tmp_dir.exists():
-            live_tmp_paths = set()
-            for entry in journal.list_entries():
-                data = entry.get("data", {})
-                for k in ("stage_dir", "download_dir", "trash_path"):
-                    val = data.get(k)
-                    if isinstance(val, str) and val:
-                        live_tmp_paths.add(str(Path(val).resolve()))
+            live_tmp_paths = _collect_live_tmp_paths(journal.list_entries())
 
             for entry in list(config.tmp_dir.iterdir()):
                 if str(entry.resolve()) in live_tmp_paths:
@@ -135,21 +135,59 @@ def run_gc(
                     reclaimed_cache_bytes += size
                     removed_cache_files += 1
                     if not dry_run:
-                        make_writable_recursive(entry)
-                        shutil.rmtree(entry, ignore_errors=True)
-                elif entry.is_file():
-                    reclaimed_cache_bytes += entry.stat().st_size
+                        try:
+                            make_writable_recursive(entry)
+                            shutil.rmtree(entry)
+                        except OSError as exc:
+                            cache_errors.append(f"Failed cleaning tmp dir {entry.name}: {exc}")
+                elif entry.is_file() or entry.is_symlink():
+                    size = entry.stat().st_size if not entry.is_symlink() else 0
+                    reclaimed_cache_bytes += size
                     removed_cache_files += 1
                     if not dry_run:
-                        entry.unlink()
+                        try:
+                            entry.unlink()
+                        except OSError as exc:
+                            cache_errors.append(f"Failed removing tmp item {entry.name}: {exc}")
 
-        if include_cache and config.wheel_cache_dir.exists():
-            for whl in list(config.wheel_cache_dir.iterdir()):
-                if whl.is_file():
-                    reclaimed_cache_bytes += whl.stat().st_size
+        metadata_cache_dir = config.cache_dir / "metadata"
+        if include_cache and metadata_cache_dir.exists():
+            for entry in sorted(metadata_cache_dir.iterdir()):
+                if entry.is_symlink():
                     removed_cache_files += 1
                     if not dry_run:
-                        whl.unlink()
+                        try:
+                            entry.unlink()
+                        except OSError as exc:
+                            cache_errors.append(
+                                f"Failed removing metadata cache link {entry.name}: {exc}"
+                            )
+                elif entry.is_dir():
+                    size = _dir_bytes(entry)
+                    file_cnt = sum(
+                        1 for f in entry.rglob("*") if f.is_file() and not f.is_symlink()
+                    )
+                    reclaimed_cache_bytes += size
+                    removed_cache_files += max(1, file_cnt)
+                    if not dry_run:
+                        try:
+                            make_writable_recursive(entry)
+                            shutil.rmtree(entry)
+                        except OSError as exc:
+                            cache_errors.append(
+                                f"Failed cleaning metadata cache dir {entry.name}: {exc}"
+                            )
+                elif entry.is_file():
+                    size = entry.stat().st_size
+                    reclaimed_cache_bytes += size
+                    removed_cache_files += 1
+                    if not dry_run:
+                        try:
+                            entry.unlink()
+                        except OSError as exc:
+                            cache_errors.append(
+                                f"Failed removing metadata cache file {entry.name}: {exc}"
+                            )
 
         if not dry_run:
             db.checkpoint()
@@ -161,4 +199,5 @@ def run_gc(
             reclaimed_cache_bytes=reclaimed_cache_bytes,
             removed_cache_files=removed_cache_files,
             orphaned_dirs=tuple(orphaned_strs),
+            errors=tuple(cache_errors),
         )

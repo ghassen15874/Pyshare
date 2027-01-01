@@ -68,7 +68,7 @@ from pyshare.python_manager import (
 )
 from pyshare.resolver import (
     ResolvedPackage,
-    acquire_wheel,
+    acquire_temporary_wheel,
     merge_requirements,
     parse_requirement_str,
     parse_requirements_file,
@@ -353,6 +353,58 @@ class ProjectManager:
                     shutil.rmtree(target_dir, ignore_errors=True)
                 raise
 
+    def _ensure_store_items(
+        self,
+        *,
+        project_name: str,
+        resolved_pkgs: list[ResolvedPackage],
+        env_info: EnvInfo,
+        find_links: list[str] | None = None,
+        no_index: bool = False,
+        index_url: str | None = None,
+        extra_index_urls: list[str] | None = None,
+        allow_sdist: bool = False,
+    ) -> list[tuple[ResolvedPackage, StorePackageRecord, str]]:
+        """Resolve every package cleanly into verified Central Store entries before mutating env."""
+        store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
+        for rpkg in resolved_pkgs:
+            expected_whl_sha = rpkg.expected_wheel_sha256
+            expected_sd_sha = rpkg.expected_sdist_sha256
+            existing_store: StorePackageRecord | None = None
+            # When an sdist digest is explicitly pinned, Store entries lack source tarball
+            # provenance and cannot be assumed built from that exact sdist; acquire/verify sdist instead.
+            if rpkg.is_wheel or expected_sd_sha is None:
+                existing_store = self.store.find_compatible(
+                    rpkg.name,
+                    rpkg.version,
+                    env_info.supported_tags,
+                    verify=True,
+                    expected_sha256=expected_whl_sha,
+                    expected_tag_key=rpkg.tag_key if rpkg.is_wheel else None,
+                )
+            if existing_store is not None:
+                store_items.append((rpkg, existing_store, "reused"))
+                continue
+
+            with acquire_temporary_wheel(
+                rpkg,
+                env_info=env_info,
+                config=self.config,
+                find_links=find_links or [],
+                no_index=no_index,
+                index_url=index_url,
+                extra_index_urls=extra_index_urls or [],
+                allow_sdist=allow_sdist,
+            ) as wheel_path:
+                stored_rec = self.store.ingest_wheel(wheel_path)
+            if is_tag_set_compatible(stored_rec.wheel_tags, env_info.supported_tags) is None:
+                raise CompatibilityError(
+                    f"Wheel {stored_rec.wheel_filename} is not compatible with "
+                    f"project '{project_name}' Python {env_info.python_version}"
+                )
+            store_items.append((rpkg, stored_rec, "stored"))
+        return store_items
+
     def install(
         self,
         project: ProjectRecord,
@@ -438,37 +490,16 @@ class ProjectManager:
                 )
 
                 # Phase 1: Ensure every resolved package is verified in the central store BEFORE mutating the env
-                store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
-                for rpkg in resolved_pkgs:
-                    existing_store = self.store.find_compatible(
-                        rpkg.name, rpkg.version, env_info.supported_tags, verify=True
-                    )
-                    if existing_store is not None:
-                        store_items.append((rpkg, existing_store, "reused"))
-                        continue
-
-                    wheel_path = acquire_wheel(
-                        rpkg,
-                        env_info=env_info,
-                        config=self.config,
-                        find_links=all_find_links,
-                        no_index=effective_no_index,
-                        index_url=effective_index_url,
-                        extra_index_urls=all_extra_indexes,
-                        allow_sdist=allow_sdist,
-                    )
-                    stored_rec = self.store.ingest_wheel(wheel_path)
-                    if (
-                        is_tag_set_compatible(
-                            stored_rec.wheel_tags, env_info.supported_tags
-                        )
-                        is None
-                    ):
-                        raise CompatibilityError(
-                            f"Wheel {stored_rec.wheel_filename} is not compatible with "
-                            f"project '{project.name}' Python {env_info.python_version}"
-                        )
-                    store_items.append((rpkg, stored_rec, "stored"))
+                store_items = self._ensure_store_items(
+                    project_name=project.name,
+                    resolved_pkgs=resolved_pkgs,
+                    env_info=env_info,
+                    find_links=all_find_links,
+                    no_index=effective_no_index,
+                    index_url=effective_index_url,
+                    extra_index_urls=all_extra_indexes,
+                    allow_sdist=allow_sdist,
+                )
 
                 # Phase 2: Apply links atomically with journal + rollback on error
                 return self._apply_project_packages(
@@ -819,24 +850,14 @@ class ProjectManager:
                     resolver=resolver,
                     store=self.store,
                 )
-                store_items: list[tuple[ResolvedPackage, StorePackageRecord, str]] = []
-                for rpkg in resolved_pkgs:
-                    existing_store = self.store.find_compatible(
-                        rpkg.name, rpkg.version, env_info.supported_tags, verify=True
-                    )
-                    if existing_store is not None:
-                        store_items.append((rpkg, existing_store, "reused"))
-                    else:
-                        wheel_path = acquire_wheel(
-                            rpkg,
-                            env_info=env_info,
-                            config=self.config,
-                            find_links=find_links or [],
-                            no_index=no_index,
-                            index_url=index_url,
-                        )
-                        stored_rec = self.store.ingest_wheel(wheel_path)
-                        store_items.append((rpkg, stored_rec, "stored"))
+                store_items = self._ensure_store_items(
+                    project_name=project.name,
+                    resolved_pkgs=resolved_pkgs,
+                    env_info=env_info,
+                    find_links=find_links or [],
+                    no_index=no_index,
+                    index_url=index_url,
+                )
 
                 return self._apply_project_packages(
                     project=project,

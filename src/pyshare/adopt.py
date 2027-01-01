@@ -358,7 +358,7 @@ def _stage_and_commit_adopted(
 ) -> tuple[StorePackageRecord, str, list[str]]:
 
     # Stage files from existing site-packages into central store
-    config.tmp_dir.mkdir(parents=True, exist_ok=True)
+    config.ensure_dirs()
     stage_dir = config.tmp_dir / f"adopt-{canon_name}-{version}-{uuid.uuid4().hex[:8]}"
     files_root = stage_dir / "files"
     scripts_root = stage_dir / "scripts"
